@@ -2,6 +2,7 @@ services:
   weibo-checkin:
     # linux/amd64; upstream revision a07695ab0f47cc92d81dcefc93fae1268c57d3e4
     image: ghcr.io/ranqingwen/weibo-chaohua-checkin@sha256:be8d3441ae7fd4b073f1f5b44121c2c9952fc695e664fe6a681bba948edfb38a
+    command: ["uvicorn", "cookie_writeback:app", "--host", "0.0.0.0", "--port", "8787"]
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
@@ -19,6 +20,7 @@ services:
       PANEL_PASSWORD: ${PANEL_PASSWORD:?请先在 .env 设置面板密码}
     volumes:
       - /opt/weibo-checkin/data:/app/data:Z
+      - /opt/weibo-checkin/cookie_writeback.py:/app/cookie_writeback.py:ro,Z
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m,mode=1777
     stop_grace_period: 30s

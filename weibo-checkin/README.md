@@ -24,7 +24,9 @@ cd /opt/weibo-checkin
 )
 ```
 
-将本目录 `docker-compose.yml` 的内容保存为服务器 `/opt/weibo-checkin/compose.yaml`。不要执行上游默认 Compose：上游默认会将 8787 暴露到公网，且带示例密码。
+将本目录 `docker-compose.yml` 保存为服务器 `/opt/weibo-checkin/compose.yaml`，并将 `cookie_writeback.py` 保存为 `/opt/weibo-checkin/cookie_writeback.py`（权限 `chmod 644` 供容器内 UID `10001` 只读加载）。不要执行上游默认 Compose：上游默认会将 8787 暴露到公网，且带示例密码。
+
+本配置继续使用上游固定摘要镜像，通过只读挂载的 `cookie_writeback.py` 启动 `uvicorn cookie_writeback:app`：在确认微博登录有效且未被并发重扫码覆盖的前提下，自动将微博响应下发的新非空 `Set-Cookie`（如 `SUB` / `SUBP` / `XSRF-TOKEN`）合并回写到 `accounts.json`（只增改不删除已有登录键、日志只记录 Cookie 名称不记录值），尽量延长自然有效期。如需停用该增强，删除 `command` 与 `cookie_writeback.py` 挂载行即可回退纯上游入口。
 
 本配置让应用以 UID/GID `10001:10001` 运行，程序文件只读，数据卷可写，`:Z` 适配 SELinux。服务器面板密码由 OpenSSL 随机生成，仅保存在 root 可读的 `.env`，没有写进部署文件。面板需要的是新账号，与青龙账号无关。
 
