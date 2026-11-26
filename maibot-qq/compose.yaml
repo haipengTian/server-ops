@@ -13,6 +13,10 @@ services:
       MAIBOT_STATISTICS_REPORT_PATH: /instance/data/maibot_statistics.html
     ports:
       - '127.0.0.1:${MAIBOT_WEB_PORT:-18011}:8001'
+      - '127.0.0.1:${WEIBO_NOTIFY_PORT:-18788}:18788'
+    networks:
+      - default
+      - notify
     volumes:
       - type: bind
         source: ${MAIBOT_DATA_DIR:-/opt/maibot-qq}/runtime
@@ -71,3 +75,7 @@ services:
       retries: 18
       start_period: 90s
     logging: *logging
+networks:
+  notify:
+    name: maibot-notify
+    internal: true

@@ -1,0 +1,37 @@
+services:
+  weibo-checkin:
+    # linux/amd64; upstream revision a07695ab0f47cc92d81dcefc93fae1268c57d3e4
+    image: ghcr.io/ranqingwen/weibo-chaohua-checkin@sha256:be8d3441ae7fd4b073f1f5b44121c2c9952fc695e664fe6a681bba948edfb38a
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:8787:8787"
+    networks:
+      - default
+      - maibot-notify
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONDONTWRITEBYTECODE: "1"
+      PANEL_USER: ${PANEL_USER:?请先在 .env 设置面板用户名}
+      PANEL_PASSWORD: ${PANEL_PASSWORD:?请先在 .env 设置面板密码}
+    volumes:
+      - /opt/weibo-checkin/data:/app/data:Z
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m,mode=1777
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8787/login', timeout=5); assert r.status == 200"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 4
+
+networks:
+  maibot-notify:
+    external: true
