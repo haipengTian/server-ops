@@ -385,3 +385,7 @@ class SessionContinuityPlugin(MaiBotPlugin):
                     except Exception:
                         self.ctx.logger.warning("[continuity] 已发送，但台账确认状态未保存；不自动重发")
             return bridge.sent[media_ref]
+
+
+def create_plugin() -> SessionContinuityPlugin:
+    return SessionContinuityPlugin()

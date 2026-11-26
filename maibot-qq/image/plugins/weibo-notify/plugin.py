@@ -716,3 +716,7 @@ class WeiboNotifyPlugin(MaiBotPlugin):
             self.history = []
             await self._save_state()
         return {"success": True}
+
+
+def create_plugin() -> WeiboNotifyPlugin:
+    return WeiboNotifyPlugin()

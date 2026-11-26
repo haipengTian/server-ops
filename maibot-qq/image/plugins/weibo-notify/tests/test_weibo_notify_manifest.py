@@ -39,3 +39,22 @@ def test_webui_declaration_loads_on_pinned_host():
     assert extension.workspace_title == "微博签到推送"
     assert len(extension.pages) == 1
     assert extension.pages[0].id == "weibo_notify"
+
+
+def test_plugin_exports_create_plugin_and_passes_host_loader_contract():
+    _add_host_path()
+    import importlib.util
+    from src.plugin_runtime.runner.plugin_loader import PluginLoader
+
+    spec = importlib.util.spec_from_file_location(
+        "weibo_notify_loader_check",
+        PLUGIN_ROOT / "plugin.py",
+        submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    assert hasattr(module, "create_plugin"), "plugin.py must export create_plugin()"
+    instance = module.create_plugin()
+    PluginLoader._validate_sdk_plugin_contract("haipengtian.weibo-notify", instance)
