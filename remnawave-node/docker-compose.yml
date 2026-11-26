@@ -6,7 +6,7 @@ services:
     container_name: remnanode
     hostname: remnanode
     restart: unless-stopped
-    init: true
+    # remnawave/node 内置 s6-overlay (/init) 必须作为 PID 1，不能开启 init: true
     network_mode: host
     cap_add:
       - NET_ADMIN

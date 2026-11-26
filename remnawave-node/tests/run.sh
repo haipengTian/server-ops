@@ -14,6 +14,10 @@ if command -v shellcheck >/dev/null 2>&1; then
 fi
 
 echo "==> Validating docker-compose.yml with synthetic SECRET_KEY"
+if grep -qE '^[[:space:]]*init:[[:space:]]*true' "$ROOT/docker-compose.yml"; then
+  echo "remnanode uses s6-overlay and must not set init: true" >&2
+  exit 1
+fi
 SECRET_KEY="synthetic-base64-secret-for-validation" \
   docker compose --env-file "$ROOT/.env.example" -f "$ROOT/docker-compose.yml" config --quiet
 
