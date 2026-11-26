@@ -1,0 +1,16 @@
+name: Remnawave Node deployment checks
+on:
+  push:
+    paths: ['remnawave-node/**', '.github/workflows/remnawave-node-checks.yml']
+  pull_request:
+    paths: ['remnawave-node/**', '.github/workflows/remnawave-node-checks.yml']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run remnawave-node regression checks
+        run: bash remnawave-node/tests/run.sh

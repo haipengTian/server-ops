@@ -1,0 +1,26 @@
+name: remnawave-node
+
+services:
+  remnanode:
+    image: ${REMNANODE_IMAGE:-remnawave/node:3.4.6}
+    container_name: remnanode
+    hostname: remnanode
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    mem_limit: ${REMNANODE_MEM_LIMIT:-384m}
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      TZ: Asia/Shanghai
+      NODE_PORT: ${NODE_PORT:-2222}
+      SECRET_KEY: ${SECRET_KEY:?请先在 .env 填入 Remnawave 面板生成的 SECRET_KEY}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
