@@ -1,0 +1,26 @@
+name: VPN Portal deployment checks
+
+on:
+  push:
+    paths: ['vpn-portal/**', '.github/workflows/vpn-portal-checks.yml']
+  pull_request:
+    paths: ['vpn-portal/**', '.github/workflows/vpn-portal-checks.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and lint
+        run: |
+          find vpn-portal -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          shellcheck -P SCRIPTDIR -x vpn-portal/*.sh
+      - name: Pull-only Compose configuration
+        run: |
+          cp vpn-portal/.env.example vpn-portal/.env
+          trap 'rm -f vpn-portal/.env' EXIT
+          docker compose --env-file vpn-portal/.env -f vpn-portal/docker-compose.yml config --quiet

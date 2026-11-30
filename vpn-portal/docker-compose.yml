@@ -1,0 +1,46 @@
+services:
+  vpn-portal:
+    image: ${VPN_PORTAL_IMAGE:?先运行 init.sh 设置镜像}
+    restart: unless-stopped
+    init: true
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${VPN_PORTAL_HOST_PORT:-3018}:3018"
+    volumes:
+      - ${VPN_PORTAL_DATA_DIR:?先运行 init.sh}/data:/app/data:Z
+    environment:
+      NODE_ENV: production
+      HOSTNAME: "0.0.0.0"
+      PORT: "3018"
+      PORTAL_MODE: ${PORTAL_MODE:-live}
+      PORTAL_ORIGIN: ${PORTAL_ORIGIN:?先运行 init.sh 配置公网来源}
+      PORTAL_DATA_DIR: /app/data
+      TZ: ${TZ:-Asia/Shanghai}
+    mem_limit: ${VPN_PORTAL_MEM_LIMIT:-512m}
+    cpus: ${VPN_PORTAL_CPUS:-1}
+    pids_limit: 256
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          (async () => {
+            const base = 'http://127.0.0.1:3018';
+            const login = await fetch(base + '/login', { signal: AbortSignal.timeout(5000) });
+            if (!login.ok) process.exit(1);
+            const me = await fetch(base + '/api/portal/auth/me', { signal: AbortSignal.timeout(5000) });
+            if (!me.ok) process.exit(1);
+            const meJson = await me.json();
+            if (meJson.mode !== 'live' || meJson.user !== null) process.exit(1);
+            const adminApi = await fetch(base + '/api/portal/admin/customers', { signal: AbortSignal.timeout(5000) });
+            if (adminApi.status !== 401) process.exit(1);
+          })().catch(() => process.exit(1));
+      interval: 20s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
