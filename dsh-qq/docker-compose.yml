@@ -1,0 +1,39 @@
+# DeepSeek Harness + qfish（QQ 群聊独立隔离实例）
+# 复用现有 maibot-qq 的 SnowLuma（容器内 ws://snowluma:13001），与 /opt/dsh 完全隔离
+name: dsh-qq
+
+services:
+  dsh-qq:
+    build:
+      context: .
+      args:
+        DSH_VERSION: ${DSH_VERSION:?在 .env 中设置}
+    image: dsh-qq-local:${DSH_VERSION}
+    restart: unless-stopped
+    init: true
+    environment:
+      TZ: Asia/Shanghai
+      DSH_QQ_HOST_PORT: ${DSH_QQ_HOST_PORT:-3082}
+      DSH_QQ_DOMAIN: ${DSH_QQ_DOMAIN:-}
+    volumes:
+      # 独立数据目录：配置、会话、qfish 记忆/人设/表情库、独立 API 凭据
+      - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/home:/data/home
+      # 独立空工作区：不挂载宿主机任何项目目录
+      - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/workspace:/workspace
+    ports:
+      # 只发布到本机回环地址；可通过 SSH 隧道或主机 nginx 反代访问
+      - "127.0.0.1:${DSH_QQ_HOST_PORT:-3082}:3081"
+      - "127.0.0.1:${QFISH_CONSOLE_PORT:-3083}:8090"
+    networks:
+      - default
+      - snowluma
+    mem_limit: ${DSH_QQ_MEM_LIMIT:-2g}
+    cpus: ${DSH_QQ_CPUS:-2}
+    pids_limit: 1024
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  snowluma:
+    external: true
+    name: ${SNOWLUMA_NETWORK:-maibot-qq_default}

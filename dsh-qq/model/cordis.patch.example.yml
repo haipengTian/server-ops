@@ -1,0 +1,65 @@
+# dsh-qq 配置文件（模板）。setup-config.sh 会把它复制到：
+#   /opt/dsh-qq/home/profiles/web/cordis.patch.yml
+#
+# 包含三段：
+#   1. llm-pi-ai           模型提供商（API Key 写在 /opt/dsh-qq/home/.credentials.yaml）
+#   2. agent-default-model 新建 QQ 会话使用的默认模型（必填，否则新群会话会被判 blocked）
+#   3. qfish               OneBot v11 连接 SnowLuma + 群聊分群白名单 + 网页控制台
+#
+# 注意：修改模型或 qfish 配置后，建议执行 `docker compose restart dsh-qq` 让插件立刻生效。
+
+- id: llm-pi-ai
+  config:
+    providers:
+      relay:
+        displayName: QQ群专用中转
+        # 对应 .credentials.yaml 里 refs 下的名字（建议单独签一个带每日额度上限的 Key）
+        apiKeyEnv: RELAY_API_KEY
+        # openai-completions / openai-responses / anthropic-messages
+        api: openai-completions
+        baseURL: https://relay.example.com/v1
+        # api 改成 anthropic-messages 时删掉整个 compat 段
+        compat:
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+        models:
+          # id 必须和中转的模型名一字不差；群聊建议选支持视觉（看图/看B站九宫格）且性价比高的模型
+          - id: your-model-id
+            name: 群聊模型
+            contextWindow: 128000
+
+- id: agent-default-model
+  config:
+    # 必须与上面 providers 下的提供商 ID、模型 ID 一致；不要填 reasoningEffort
+    provider: relay
+    model: your-model-id
+
+- id: qfish
+  name: qfish
+  config:
+    # 直连现有 maibot-qq 容器的 SnowLuma OneBot v11 正向 WebSocket
+    transport: forward-ws
+    url: ws://snowluma:13001
+    # 如果 SnowLuma 的 13001 配置了 token，把这里改成 ONEBOT_ACCESS_TOKEN，
+    # 并在 .credentials.yaml 的 refs 下填入相同的 token（可在 /opt/maibot-qq/runtime/plugins/snowluma-adapter/config.toml 查看）
+    accessTokenRef: ''
+    # 机器人 QQ 号，留空自动识别
+    selfId: ''
+    # 关闭私聊：私聊继续留给糯糯（MaiBot），避免两边同时回复
+    respondToPrivate: false
+    respondToGroup: true
+    # true：群里被 @ 或叫名字必回，平时按低概率自然插话并有 120s 接话窗口（可在 qfish 控制台细调）
+    groupMentionOnly: true
+    # 用户级放行全部（仅对下方群白名单内的群生效），这样白名单群里的所有朋友都能正常和它聊天
+    userAccessMode: blocklist
+    userIds: []
+    # 分群白名单（关键！）：只填你想给 DSH 接管的测试群号，务必不要和糯糯（MaiBot）启用的群重叠
+    groupAccessMode: allowlist
+    groupIds:
+      - '把这里换成你的测试群号'
+    # qfish 网页控制台（人设/心情/记忆/黑话/表情库/日志）；容器内监听 0.0.0.0:8090，宿主机只绑定 127.0.0.1
+    consoleEnabled: true
+    consolePort: 8090
+    consoleListen: 0.0.0.0
+    # 留空会自动生成并保存到 /opt/dsh-qq/home/profiles/web/onebot-data/console-token.txt；也可手填一长串固定令牌
+    consoleToken: ''
