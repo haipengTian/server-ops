@@ -1,0 +1,20 @@
+{
+  "name": "dsh-weibo-query",
+  "version": "0.1.0",
+  "description": "DSH AI tool plugin to query Weibo chaohua check-in status, streaks, failures, and history via weibo-notify.",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "dsh": "^0.2.1-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.0.5",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.1-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2"
+  }
+}

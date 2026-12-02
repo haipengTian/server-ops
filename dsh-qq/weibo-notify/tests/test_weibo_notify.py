@@ -1,0 +1,124 @@
+"""weibo-notify 核心逻辑测试：解析、路由、连签、排版、存储与 AI 查询权限。"""
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from weibo_notify.formatter import format_events
+from weibo_notify.parser import parse_webhook_payload
+from weibo_notify.routing import resolve_deliveries
+from weibo_notify.store import WeiboNotifyStore
+
+
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+class TestWeiboNotify(unittest.TestCase):
+    def test_parse_and_format_checkin_success_and_failure(self) -> None:
+        ok_payload = {
+            "msgtype": "text",
+            "text": {
+                "content": (
+                    "微博超话签到完成\n"
+                    "账号：糯糯大号\n"
+                    "触发方式：定时签到\n"
+                    "共 5 个超话，之前已签：1 个，本次成功：4 个，本次失败：0 个"
+                )
+            },
+        }
+        events = parse_webhook_payload(ok_payload)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].event_type, "checkin_success")
+        self.assertEqual(events[0].account, "糯糯大号")
+        self.assertEqual(events[0].success, 4)
+
+        fail_payload = {
+            "msgtype": "text",
+            "text": {
+                "content": (
+                    "微博超话签到结果\n"
+                    "账号：糯糯大号\n"
+                    "触发方式：手动签到\n"
+                    "共 5 个超话，之前已签：2 个，本次成功：2 个，本次失败：1 个\n"
+                    "失败明细：\n"
+                    "- 测试超话：接口超时"
+                )
+            },
+        }
+        fail_events = parse_webhook_payload(fail_payload)
+        self.assertEqual(fail_events[0].event_type, "checkin_failed")
+        self.assertEqual(fail_events[0].failed_count, 1)
+        self.assertEqual(fail_events[0].failed_details, ("测试超话：接口超时",))
+
+        rendered = format_events(fail_events, style="card", panel_url="https://wb.thpvip.com")
+        self.assertIn("测试超话：接口超时", rendered)
+        self.assertIn("https://wb.thpvip.com", rendered)
+
+    def test_store_routes_streaks_and_ai_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WeiboNotifyStore(tmp)
+            rule = store.upsert_rule(
+                {
+                    "account": "*",
+                    "event": "checkin",
+                    "target_type": "group",
+                    "target_id": "123456789",
+                    "note": "朋友群",
+                }
+            )
+            self.assertEqual(rule["target_id"], "123456789")
+
+            day1 = datetime(2026, 12, 1, 8, 5, tzinfo=SHANGHAI)
+            day2 = datetime(2026, 12, 2, 8, 5, tzinfo=SHANGHAI)
+
+            ev1 = parse_webhook_payload(
+                {
+                    "title": "微博超话签到完成",
+                    "content": "账号：测试号\n共 3 个超话\n之前已签：0 个\n本次成功：3 个\n本次失败：0 个",
+                }
+            )
+            enriched1 = store.enrich_and_record_events(ev1, now=day1)
+            self.assertEqual(enriched1[0].streak_days, 1)
+            store.append_history(enriched1, [{"target": "QQ群:123456789", "ok": True}], now=day1)
+
+            ev2 = parse_webhook_payload(
+                {
+                    "title": "微博超话签到完成",
+                    "content": "账号：测试号\n共 3 个超话\n之前已签：0 个\n本次成功：2 个\n本次失败：1 个\n失败明细：\n- 小黑子超话：风控",
+                }
+            )
+            enriched2 = store.enrich_and_record_events(ev2, now=day2)
+            self.assertEqual(enriched2[0].streak_days, 2)
+            deliveries = resolve_deliveries(enriched2, store.get_rule_objects())
+            self.assertEqual(len(deliveries), 1)
+            store.append_history(enriched2, [{"target": "QQ群:123456789", "ok": True}], now=day2)
+
+            overview = store.query_for_ai(action="overview", now=day2)
+            self.assertIn("测试号", overview["summary"])
+            self.assertIn("连签 2 天", overview["summary"])
+            self.assertIn("小黑子超话：风控", overview["summary"])
+
+            failures = store.query_for_ai(action="failures", now=day2)
+            self.assertEqual(len(failures["records"]), 1)
+            self.assertIn("小黑子超话：风控", failures["summary"])
+
+            # 权限测试：默认 all 允许；切 allowlist 后严格校验群号/QQ号
+            self.assertTrue(store.is_ai_caller_allowed(group_id="999999", user_id="888888"))
+            store.update_settings(
+                {
+                    "ai_query_mode": "allowlist",
+                    "ai_allowed_groups": ["123456789"],
+                    "ai_allowed_users": ["100001"],
+                }
+            )
+            self.assertTrue(store.is_ai_caller_allowed(group_id="123456789", user_id="999999"))
+            self.assertTrue(store.is_ai_caller_allowed(group_id="555555", user_id="100001"))
+            self.assertFalse(store.is_ai_caller_allowed(group_id="555555", user_id="999999"))
+
+
+if __name__ == "__main__":
+    unittest.main()

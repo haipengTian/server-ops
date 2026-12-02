@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>微博签到 QQ 推送与 AI 查询面板</title>
+  <style>
+    :root {
+      --bg: #f6f7fb; --card: #ffffff; --ink: #1e2430; --muted: #667085;
+      --line: #e4e7ec; --accent: #2563eb; --accent-hover: #1d4ed8;
+      --ok: #15803d; --warn: #b45309; --bad: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+    h1 { font-size: 20px; margin: 0; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .tab { padding: 8px 14px; border: 1px solid var(--line); background: var(--card); border-radius: 8px; cursor: pointer; font-size: 14px; color: var(--ink); }
+    .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+    .card h2 { font-size: 16px; margin: 0 0 12px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
+    input, select, textarea { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; color: var(--ink); background: #fff; }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; font-size: 14px; color: var(--ink); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger { color: var(--bad); border-color: #fecaca; background: #fef2f2; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+    .badge.ok { background: #dcfce7; color: var(--ok); }
+    .badge.bad { background: #fee2e2; color: var(--bad); }
+    .badge.warn { background: #fef3c7; color: var(--warn); }
+    .badge.muted { background: #f2f4f7; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+    .codebox { background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .toast { position: fixed; right: 20px; bottom: 20px; background: #111827; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; z-index: 99; }
+    .login-box { max-width: 380px; margin: 90px auto; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div id="loginView" class="card login-box hidden">
+    <h2>微博签到推送面板登录</h2>
+    <p class="sub">密码保存在服务器 /opt/server-ops/dsh-qq/.env 的 WEIBO_NOTIFY_ADMIN_PASSWORD</p>
+    <form id="loginForm" class="row" style="flex-direction:column;align-items:stretch;margin-top:14px;">
+      <input id="loginPassword" type="password" placeholder="输入管理密码" required />
+      <button class="primary" type="submit">登录</button>
+    </form>
+  </div>
+
+  <div id="appView" class="hidden">
+    <header>
+      <div>
+        <h1>微博超话签到 · QQ 推送与 AI 查询</h1>
+        <div class="sub">接收 wb.thpvip.com 推送 → 经 SnowLuma 推到指定 QQ 群/私聊，同时支持 QQ 内向 AI 查询</div>
+      </div>
+      <div class="row">
+        <button class="primary" id="btnTestPush">一键测试推送</button>
+        <button id="btnRefresh">刷新</button>
+        <button id="btnLogout">退出</button>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="rules">推送路由</button>
+      <button class="tab" data-tab="accounts">账号与连签</button>
+      <button class="tab" data-tab="history">最近记录</button>
+      <button class="tab" data-tab="settings">Webhook 与 AI 权限</button>
+    </div>
+
+    <section id="tab-rules">
+      <div class="card">
+        <h2>添加推送规则（决定发到哪个 QQ 群或个人）</h2>
+        <form id="ruleForm" class="grid">
+          <label>微博账号昵称（* 表示全部）
+            <input name="account" value="*" placeholder="* 或具体微博昵称" />
+          </label>
+          <label>触发事件
+            <select name="event">
+              <option value="checkin">签到结果（成功+失败）</option>
+              <option value="all">全部事件（含失效与测试）</option>
+              <option value="checkin_success">仅签到成功</option>
+              <option value="checkin_failed">仅签到失败</option>
+              <option value="login_expired">登录失效/异常</option>
+              <option value="login_ok">登录检测正常</option>
+              <option value="test">测试推送</option>
+            </select>
+          </label>
+          <label>推送目标类型
+            <select name="target_type">
+              <option value="group">QQ群</option>
+              <option value="private">QQ私聊</option>
+            </select>
+          </label>
+          <label>QQ 群号 / QQ 号
+            <input name="target_id" required placeholder="5-15位数字" />
+          </label>
+          <label>备注（可选）
+            <input name="note" placeholder="如：朋友群 / 我的大号" />
+          </label>
+          <label style="justify-content:flex-end;">
+            <span>&nbsp;</span>
+            <button class="primary" type="submit">添加规则</button>
+          </label>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>当前推送规则</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>账号</th><th>事件</th><th>目标</th><th>备注</th><th>状态</th><th>操作</th></tr>
+            </thead>
+            <tbody id="rulesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-accounts" class="hidden">
+      <div class="card">
+        <h2>各账号最新签到与连签状态</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>微博账号</th><th>今日签到</th><th>最近签到结果</th><th>连续/累计</th><th>登录状态</th></tr>
+            </thead>
+            <tbody id="accountsBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>手动校准连签天数</h2>
+        <form id="streakForm" class="grid">
+          <label>微博账号昵称
+            <input name="account" required placeholder="与微博面板昵称一致" />
+          </label>
+          <label>已连续签到天数
+            <input name="streak_days" type="number" min="0" max="9999" value="1" required />
+          </label>
+          <label>今天是否已签到
+            <select name="already_checked_today">
+              <option value="false">否（今天签完自动 +1）</option>
+              <option value="true">是（今天已算在内）</option>
+            </select>
+          </label>
+          <label style="justify-content:flex-end;">
+            <span>&nbsp;</span>
+            <button class="primary" type="submit">保存校准</button>
+          </label>
+        </form>
+      </div>
+    </section>
+
+    <section id="tab-history" class="hidden">
+      <div class="card">
+        <h2>最近签到与推送历史</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>时间</th><th>事件与账号</th><th>详情</th><th>QQ 推送结果</th></tr>
+            </thead>
+            <tbody id="historyBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="hidden">
+      <div class="card">
+        <h2>微博面板 Webhook 地址（复制到 wb.thpvip.com → 设置 → 企业微信 Webhook）</h2>
+        <div class="codebox">
+          <span class="mono" id="webhookUrlBox"></span>
+          <div class="row" style="flex-shrink:0;">
+            <button id="btnCopyWebhook">复制</button>
+            <button class="danger" id="btnRotateSecret">重置密钥</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>排版与 QQ 内 AI 查询权限</h2>
+        <form id="settingsForm" class="grid">
+          <label>QQ 推送排版风格
+            <select name="style">
+              <option value="card">卡片分隔风（推荐）</option>
+              <option value="compact">简洁紧凑风</option>
+            </select>
+          </label>
+          <label>微博签到面板网址
+            <input name="panel_url" placeholder="https://wb.thpvip.com" />
+          </label>
+          <label>QQ 内 AI 查询权限
+            <select name="ai_query_mode">
+              <option value="all">全部群和私聊均可向 AI 查询</option>
+              <option value="allowlist">仅允许下方白名单群 / QQ 号查询</option>
+            </select>
+          </label>
+          <label>允许 AI 查询的群号（逗号分隔）
+            <input name="ai_allowed_groups" placeholder="仅白名单模式生效" />
+          </label>
+          <label>允许 AI 查询的 QQ 号（逗号分隔）
+            <input name="ai_allowed_users" placeholder="仅白名单模式生效" />
+          </label>
+          <label style="justify-content:flex-end;">
+            <span>&nbsp;</span>
+            <button class="primary" type="submit">保存设置</button>
+          </label>
+        </form>
+      </div>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let STATE = null;
+
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => el.style.display = 'none', 2600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('请求失败 HTTP ' + res.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function render() {
+  if (!STATE) return;
+  const evLabels = STATE.meta.event_labels || {};
+  const tLabels = STATE.meta.target_labels || {};
+
+  // Rules
+  const rb = $('#rulesBody');
+  rb.innerHTML = STATE.rules.length ? STATE.rules.map((r) => `
+    <tr>
+      <td><b>${esc(r.account)}</b></td>
+      <td>${esc(evLabels[r.event] || r.event)}</td>
+      <td>${esc(tLabels[r.target_type] || r.target_type)} <span class="mono">${esc(r.target_id)}</span></td>
+      <td>${esc(r.note || '')}</td>
+      <td><span class="badge ${r.enabled ? 'ok' : 'muted'}">${r.enabled ? '已启用' : '已停用'}</span></td>
+      <td class="row">
+        <button onclick="toggleRule('${esc(r.id)}')">${r.enabled ? '停用' : '启用'}</button>
+        <button class="danger" onclick="delRule('${esc(r.id)}')">删除</button>
+      </td>
+    </tr>`).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无规则，请在上方添加至少一条 QQ 群或私聊接收规则。</td></tr>';
+
+  // Accounts
+  const ab = $('#accountsBody');
+  ab.innerHTML = STATE.accounts.length ? STATE.accounts.map((a) => {
+    const cBadge = a.last_checkin_status === 'checkin_failed'
+      ? '<span class="badge bad">签到异常</span>'
+      : (a.last_checkin_status === 'checkin_success' ? '<span class="badge ok">签到成功</span>' : '<span class="badge muted">暂无</span>');
+    const lBadge = a.last_login_status === 'login_expired'
+      ? '<span class="badge bad">已失效</span>'
+      : (a.last_login_status === 'login_ok' ? '<span class="badge ok">正常</span>' : '<span class="badge muted">未检测</span>');
+    const fails = (a.last_failed_details || []).length ? `<div style="color:var(--bad);margin-top:4px;">失败：${esc(a.last_failed_details.join('；'))}</div>` : '';
+    return `
+      <tr>
+        <td><b>${esc(a.account)}</b></td>
+        <td><span class="badge ${a.checked_in_today ? 'ok' : 'warn'}">${a.checked_in_today ? '今日已签' : '今日未签'}</span></td>
+        <td>${cBadge} <span class="sub">${esc(a.last_checkin_at || '')}</span>
+          ${a.last_total !== undefined ? `<div class="sub">共 ${a.last_total}｜新签 ${a.last_success || 0}｜已签 ${a.last_done_before || 0}｜失败 ${a.last_failed_count || 0}</div>` : ''}${fails}
+        </td>
+        <td>🔥 ${a.streak_days || 0} 天 / 累计 ${a.total_checkin_days || 0} 天</td>
+        <td>${lBadge} <div class="sub">${esc(a.last_login_text || a.last_login_at || '')}</div></td>
+      </tr>`;
+  }).join('') : '<tr><td colspan="5" style="color:var(--muted)">暂未收到签到记录，配置好 Webhook 后触发一次签到即可展示。</td></tr>';
+
+  // History
+  const hb = $('#historyBody');
+  hb.innerHTML = STATE.history.length ? STATE.history.map((h) => {
+    const evs = (h.events || []).map((e) => {
+      const cls = (e.event_type === 'checkin_failed' || e.event_type === 'login_expired') ? 'bad' : (e.event_type === 'test' ? 'muted' : 'ok');
+      return `<span class="badge ${cls}">${esc(e.event_label)}</span> ${esc(e.account || '')}`;
+    }).join('<br/>');
+    const details = (h.events || []).map((e) => {
+      if (e.event_type === 'checkin_success' || e.event_type === 'checkin_failed') {
+        let s = `共${e.total}｜新签${e.success}｜已签${e.done_before}｜失败${e.failed_count}`;
+        if (e.failed_details && e.failed_details.length) s += '｜' + e.failed_details.join('；');
+        return esc(s);
+      }
+      return esc(e.status_text || e.title || '');
+    }).join('<br/>');
+    const dels = (h.deliveries || []).length ? h.deliveries.map((d) =>
+      d.ok ? `<span class="badge ok">${esc(d.target)}</span>` : `<span class="badge bad" title="${esc(d.error || '')}">${esc(d.target)} 失败</span>`
+    ).join(' ') : '<span class="badge muted">无命中规则</span>';
+    return `<tr><td class="mono">${esc(h.time)}</td><td>${evs}</td><td>${details}</td><td>${dels}</td></tr>`;
+  }).join('') : '<tr><td colspan="4" style="color:var(--muted)">暂无推送历史。</td></tr>';
+
+  // Settings
+  $('#webhookUrlBox').textContent = STATE.webhook_url;
+  const f = $('#settingsForm');
+  f.style.value = STATE.settings.style || 'card';
+  f.panel_url.value = STATE.settings.panel_url || '';
+  f.ai_query_mode.value = STATE.settings.ai_query_mode || 'all';
+  f.ai_allowed_groups.value = (STATE.settings.ai_allowed_groups || []).join(', ');
+  f.ai_allowed_users.value = (STATE.settings.ai_allowed_users || []).join(', ');
+}
+
+async function loadState() {
+  STATE = await api('/api/state');
+  render();
+}
+
+window.toggleRule = async (id) => {
+  const rule = STATE.rules.find((r) => r.id === id);
+  if (!rule) return;
+  try {
+    await api('/api/rules', { method: 'POST', body: JSON.stringify({ ...rule, enabled: !rule.enabled }) });
+    toast('已更新规则状态');
+    await loadState();
+  } catch (e) { toast(e.message); }
+};
+
+window.delRule = async (id) => {
+  if (!confirm('确认删除这条推送规则？')) return;
+  try {
+    await api('/api/rules/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('已删除');
+    await loadState();
+  } catch (e) { toast(e.message); }
+};
+
+document.querySelectorAll('.tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    ['rules', 'accounts', 'history', 'settings'].forEach((t) => {
+      $('#tab-' + t).classList.toggle('hidden', t !== btn.dataset.tab);
+    });
+  });
+});
+
+$('#loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password: $('#loginPassword').value }) });
+    $('#loginPassword').value = '';
+    $('#loginView').classList.add('hidden');
+    $('#appView').classList.remove('hidden');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+$('#btnLogout').addEventListener('click', async () => {
+  await api('/api/auth/logout', { method: 'POST' });
+  location.reload();
+});
+
+$('#btnRefresh').addEventListener('click', () => loadState().then(() => toast('已刷新')));
+
+$('#btnTestPush').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/test-push', { method: 'POST', body: '{}' });
+    const n = (res.deliveries || []).length;
+    const ok = (res.deliveries || []).filter((d) => d.ok).length;
+    toast(n ? `测试推送已发送：成功 ${ok}/${n}` : '没有命中测试推送的规则，请先添加规则（事件选「全部事件」或「测试推送」）');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+$('#ruleForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    await api('/api/rules', {
+      method: 'POST',
+      body: JSON.stringify({
+        account: fd.get('account'),
+        event: fd.get('event'),
+        target_type: fd.get('target_type'),
+        target_id: fd.get('target_id'),
+        note: fd.get('note'),
+        enabled: true,
+      }),
+    });
+    e.target.target_id.value = '';
+    e.target.note.value = '';
+    toast('规则已添加');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+$('#streakForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    await api('/api/streaks/calibrate', {
+      method: 'POST',
+      body: JSON.stringify({
+        account: fd.get('account'),
+        streak_days: Number(fd.get('streak_days')),
+        already_checked_today: fd.get('already_checked_today') === 'true',
+      }),
+    });
+    toast('连签天数已校准');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+$('#settingsForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        style: fd.get('style'),
+        panel_url: fd.get('panel_url'),
+        ai_query_mode: fd.get('ai_query_mode'),
+        ai_allowed_groups: fd.get('ai_allowed_groups'),
+        ai_allowed_users: fd.get('ai_allowed_users'),
+      }),
+    });
+    toast('设置已保存');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+$('#btnCopyWebhook').addEventListener('click', async () => {
+  await navigator.clipboard.writeText($('#webhookUrlBox').textContent);
+  toast('已复制 Webhook 地址');
+});
+
+$('#btnRotateSecret').addEventListener('click', async () => {
+  if (!confirm('重置后需要同步更新 wb.thpvip.com 里的 Webhook 地址，确定？')) return;
+  try {
+    await api('/api/settings/rotate-secret', { method: 'POST', body: '{}' });
+    toast('Webhook 密钥已重置');
+    await loadState();
+  } catch (err) { toast(err.message); }
+});
+
+(async () => {
+  const st = await api('/api/auth/status');
+  if (st.authenticated) {
+    $('#appView').classList.remove('hidden');
+    await loadState();
+  } else {
+    $('#loginView').classList.remove('hidden');
+  }
+})();
+</script>
+</body>
+</html>

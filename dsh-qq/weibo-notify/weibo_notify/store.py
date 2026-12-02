@@ -1,0 +1,462 @@
+"""持久化存储：配置、推送路由规则、连签统计、账号最新快照、推送历史与 AI 查询汇总。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import secrets
+import threading
+import uuid
+from typing import Any
+
+from .parser import EVENT_LABELS, ParsedEvent
+from .routing import RouteRule, normalize_target_id
+from .streak import AccountStreak, calibrate_streak, get_active_streak, record_checkin
+
+
+SHANGHAI = timezone(timedelta(hours=8))
+MAX_HISTORY = 200
+
+
+def now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI)
+
+
+def _normalize_id_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.replace("，", ",").replace("\n", ",").split(",") if x.strip()]
+    elif isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        try:
+            nid = normalize_target_id(item)
+        except ValueError:
+            continue
+        if nid not in out:
+            out.append(nid)
+    return out
+
+
+class WeiboNotifyStore:
+    def __init__(self, data_dir: str | Path) -> None:
+        self.data_dir = Path(data_dir)
+        self.state_file = self.data_dir / "state.json"
+        self._lock = threading.RLock()
+        self.settings: dict[str, Any] = {}
+        self.rules: list[RouteRule] = []
+        self.streaks: dict[str, AccountStreak] = {}
+        self.accounts: dict[str, dict[str, Any]] = {}
+        self.history: list[dict[str, Any]] = []
+        self._load()
+
+    def _default_settings(self) -> dict[str, Any]:
+        return {
+            "webhook_secret": os.environ.get("WEIBO_NOTIFY_WEBHOOK_SECRET", "").strip() or secrets.token_hex(24),
+            "style": "card",
+            "panel_url": os.environ.get("WEIBO_PANEL_URL", "https://wb.thpvip.com").strip() or "https://wb.thpvip.com",
+            "ai_query_mode": "all",  # all | allowlist
+            "ai_allowed_groups": [],
+            "ai_allowed_users": [],
+        }
+
+    def _load(self) -> None:
+        with self._lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            defaults = self._default_settings()
+            if not self.state_file.exists():
+                self.settings = defaults
+                self._save_locked()
+                return
+            try:
+                raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+            saved_settings = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+            merged = dict(defaults)
+            merged.update({k: v for k, v in saved_settings.items() if v is not None})
+            if not str(merged.get("webhook_secret") or "").strip():
+                merged["webhook_secret"] = secrets.token_hex(24)
+            merged["style"] = "compact" if merged.get("style") == "compact" else "card"
+            merged["ai_query_mode"] = "allowlist" if merged.get("ai_query_mode") == "allowlist" else "all"
+            merged["ai_allowed_groups"] = _normalize_id_list(merged.get("ai_allowed_groups"))
+            merged["ai_allowed_users"] = _normalize_id_list(merged.get("ai_allowed_users"))
+            self.settings = merged
+
+            rules: list[RouteRule] = []
+            for item in raw.get("rules") or []:
+                if isinstance(item, dict):
+                    try:
+                        rule = RouteRule.from_dict(item)
+                        if not rule.id:
+                            rule = replace(rule, id=uuid.uuid4().hex[:10])
+                        rules.append(rule)
+                    except ValueError:
+                        continue
+            self.rules = rules
+
+            streaks: dict[str, AccountStreak] = {}
+            raw_streaks = raw.get("streaks")
+            if isinstance(raw_streaks, dict):
+                for item in raw_streaks.values():
+                    if isinstance(item, dict):
+                        rec = AccountStreak.from_dict(item)
+                        if rec is not None:
+                            streaks[rec.account] = rec
+            self.streaks = streaks
+
+            raw_accounts = raw.get("accounts")
+            self.accounts = dict(raw_accounts) if isinstance(raw_accounts, dict) else {}
+
+            raw_history = raw.get("history")
+            self.history = list(raw_history)[:MAX_HISTORY] if isinstance(raw_history, list) else []
+            self._save_locked()
+
+    def _save_locked(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "settings": self.settings,
+            "rules": [r.to_dict() for r in self.rules],
+            "streaks": {k: v.to_dict() for k, v in self.streaks.items()},
+            "accounts": self.accounts,
+            "history": self.history[:MAX_HISTORY],
+        }
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_file)
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.settings)
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if "webhook_secret" in patch:
+                secret = str(patch["webhook_secret"] or "").strip()
+                if not secret or len(secret) < 8:
+                    raise ValueError("Webhook 密钥至少需要 8 位字符")
+                self.settings["webhook_secret"] = secret
+            if "style" in patch:
+                style = str(patch["style"] or "card").strip()
+                if style not in {"card", "compact"}:
+                    raise ValueError("排版风格必须为 card 或 compact")
+                self.settings["style"] = style
+            if "panel_url" in patch:
+                self.settings["panel_url"] = str(patch["panel_url"] or "").strip().rstrip("/")
+            if "ai_query_mode" in patch:
+                mode = str(patch["ai_query_mode"] or "all").strip()
+                if mode not in {"all", "allowlist"}:
+                    raise ValueError("AI 查询权限模式必须为 all 或 allowlist")
+                self.settings["ai_query_mode"] = mode
+            if "ai_allowed_groups" in patch:
+                self.settings["ai_allowed_groups"] = _normalize_id_list(patch["ai_allowed_groups"])
+            if "ai_allowed_users" in patch:
+                self.settings["ai_allowed_users"] = _normalize_id_list(patch["ai_allowed_users"])
+            self._save_locked()
+            return dict(self.settings)
+
+    def rotate_webhook_secret(self) -> str:
+        with self._lock:
+            secret = secrets.token_hex(24)
+            self.settings["webhook_secret"] = secret
+            self._save_locked()
+            return secret
+
+    def list_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [r.to_dict() for r in self.rules]
+
+    def get_rule_objects(self) -> list[RouteRule]:
+        with self._lock:
+            return list(self.rules)
+
+    def upsert_rule(self, raw: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            rule_id = str(raw.get("id") or "").strip() or uuid.uuid4().hex[:10]
+            rule = RouteRule.from_dict({**raw, "id": rule_id})
+            replaced = False
+            for idx, existing in enumerate(self.rules):
+                if existing.id == rule_id:
+                    self.rules[idx] = rule
+                    replaced = True
+                    break
+            if not replaced:
+                self.rules.append(rule)
+            self._save_locked()
+            return rule.to_dict()
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            before = len(self.rules)
+            self.rules = [r for r in self.rules if r.id != rule_id]
+            changed = len(self.rules) != before
+            if changed:
+                self._save_locked()
+            return changed
+
+    def enrich_and_record_events(
+        self,
+        events: list[ParsedEvent],
+        *,
+        now: datetime | None = None,
+    ) -> list[ParsedEvent]:
+        """更新连签统计与账号最新状态，并返回附带连签天数的事件列表。"""
+        current = now or now_shanghai()
+        today = current.date()
+        ts = current.strftime("%Y-%m-%d %H:%M:%S")
+        enriched: list[ParsedEvent] = []
+
+        with self._lock:
+            for ev in events:
+                streak_days = 0
+                total_days = 0
+                acc = ev.account.strip()
+
+                if acc and ev.event_type in {"checkin_success", "checkin_failed"}:
+                    completed = ev.done_before + ev.success
+                    if ev.event_type == "checkin_success" or completed > 0:
+                        rec, _ = record_checkin(self.streaks, acc, today)
+                        streak_days, total_days = rec.streak_days, rec.total_days
+                    else:
+                        streak_days, total_days = get_active_streak(self.streaks, acc, today)
+                elif acc:
+                    streak_days, total_days = get_active_streak(self.streaks, acc, today)
+
+                updated_ev = replace(ev, streak_days=streak_days, total_checkin_days=total_days)
+                enriched.append(updated_ev)
+
+                if acc:
+                    snap = dict(self.accounts.get(acc) or {"account": acc})
+                    snap["account"] = acc
+                    snap["updated_at"] = ts
+                    if ev.event_type in {"checkin_success", "checkin_failed"}:
+                        snap["last_checkin_at"] = ts
+                        snap["last_checkin_date"] = today.isoformat()
+                        snap["last_checkin_status"] = ev.event_type
+                        snap["last_trigger"] = ev.trigger
+                        snap["last_total"] = ev.total
+                        snap["last_done_before"] = ev.done_before
+                        snap["last_success"] = ev.success
+                        snap["last_failed_count"] = ev.failed_count
+                        snap["last_failed_details"] = list(ev.failed_details)
+                    elif ev.event_type in {"login_expired", "login_ok"}:
+                        snap["last_login_at"] = ts
+                        snap["last_login_status"] = ev.event_type
+                        snap["last_login_text"] = ev.status_text
+                        if ev.next_check:
+                            snap["next_check"] = ev.next_check
+                    self.accounts[acc] = snap
+
+            self._save_locked()
+        return enriched
+
+    def append_history(
+        self,
+        events: list[ParsedEvent],
+        deliveries: list[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now or now_shanghai()
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "time": current.strftime("%Y-%m-%d %H:%M:%S"),
+            "events": [
+                {
+                    "event_type": ev.event_type,
+                    "event_label": EVENT_LABELS.get(ev.event_type, ev.event_type),
+                    "account": ev.account,
+                    "title": ev.title,
+                    "trigger": ev.trigger,
+                    "total": ev.total,
+                    "done_before": ev.done_before,
+                    "success": ev.success,
+                    "failed_count": ev.failed_count,
+                    "failed_details": list(ev.failed_details),
+                    "status_text": ev.status_text,
+                    "streak_days": ev.streak_days,
+                    "total_checkin_days": ev.total_checkin_days,
+                }
+                for ev in events
+            ],
+            "deliveries": deliveries,
+        }
+        with self._lock:
+            self.history.insert(0, entry)
+            self.history = self.history[:MAX_HISTORY]
+            self._save_locked()
+        return entry
+
+    def calibrate_account_streak(
+        self,
+        account: str,
+        streak_days: int,
+        *,
+        already_checked_today: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        today = (now or now_shanghai()).date()
+        with self._lock:
+            rec = calibrate_streak(
+                self.streaks,
+                account,
+                streak_days,
+                today=today,
+                already_checked_today=already_checked_today,
+            )
+            if account.strip() and account.strip() not in self.accounts:
+                self.accounts[account.strip()] = {"account": account.strip()}
+            self._save_locked()
+            return rec.to_dict()
+
+    def list_accounts_snapshot(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        today = (now or now_shanghai()).date()
+        today_iso = today.isoformat()
+        with self._lock:
+            names = sorted(set(self.accounts.keys()) | set(self.streaks.keys()))
+            result: list[dict[str, Any]] = []
+            for name in names:
+                snap = dict(self.accounts.get(name) or {"account": name})
+                active_streak, total_days = get_active_streak(self.streaks, name, today)
+                rec = self.streaks.get(name)
+                snap["account"] = name
+                snap["streak_days"] = active_streak
+                snap["total_checkin_days"] = total_days
+                snap["last_streak_date"] = rec.last_checkin_date if rec else ""
+                snap["checked_in_today"] = (
+                    snap.get("last_checkin_date") == today_iso
+                    or (rec is not None and rec.last_checkin_date == today_iso)
+                )
+                result.append(snap)
+            return result
+
+    def list_history(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.history[: max(1, min(limit, MAX_HISTORY))])
+
+    def is_ai_caller_allowed(self, group_id: str = "", user_id: str = "") -> bool:
+        with self._lock:
+            if self.settings.get("ai_query_mode", "all") != "allowlist":
+                return True
+            gid = str(group_id or "").strip()
+            uid = str(user_id or "").strip()
+            if gid and gid in self.settings.get("ai_allowed_groups", []):
+                return True
+            if uid and uid in self.settings.get("ai_allowed_users", []):
+                return True
+            return False
+
+    def query_for_ai(
+        self,
+        *,
+        action: str = "overview",
+        account: str = "",
+        limit: int = 10,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        current = now or now_shanghai()
+        today_iso = current.date().isoformat()
+        limit = max(1, min(int(limit or 10), 30))
+        accounts = self.list_accounts_snapshot(now=current)
+        history = self.list_history(limit=80)
+        q_acc = account.strip().casefold()
+
+        if q_acc:
+            accounts = [a for a in accounts if q_acc in str(a.get("account", "")).casefold()]
+
+        def filter_events(predicate) -> list[dict[str, Any]]:
+            matched: list[dict[str, Any]] = []
+            for row in history:
+                for ev in row.get("events") or []:
+                    if q_acc and q_acc not in str(ev.get("account", "")).casefold():
+                        continue
+                    if predicate(ev):
+                        matched.append({"time": row.get("time", ""), **ev})
+                        if len(matched) >= limit:
+                            return matched
+            return matched
+
+        if action == "failures":
+            events = filter_events(lambda e: e.get("event_type") in {"checkin_failed", "login_expired"})
+            lines = [f"微博签到/登录异常记录（最近 {len(events)} 条，当前日期 {today_iso}）："]
+            if not events:
+                lines.append("暂无失败或登录失效记录。")
+            for ev in events:
+                who = ev.get("account") or "未知账号"
+                label = ev.get("event_label") or ev.get("event_type")
+                detail = "；".join(ev.get("failed_details") or []) or ev.get("status_text") or ""
+                lines.append(
+                    f"- [{ev['time']}] {who}｜{label}"
+                    + (f"｜成功{ev.get('success',0)}/失败{ev.get('failed_count',0)}" if ev.get("event_type") == "checkin_failed" else "")
+                    + (f"｜{detail}" if detail else "")
+                )
+            return {"ok": True, "today": today_iso, "records": events, "summary": "\n".join(lines)}
+
+        if action == "streaks":
+            lines = [f"微博超话连签统计（{today_iso}）："]
+            if not accounts:
+                lines.append("暂无已记录的微博账号。")
+            for a in accounts:
+                today_tag = "今日已签" if a.get("checked_in_today") else "今日未签"
+                lines.append(
+                    f"- {a['account']}：连续 {a.get('streak_days', 0)} 天（累计 {a.get('total_checkin_days', 0)} 天）｜{today_tag}"
+                )
+            return {"ok": True, "today": today_iso, "accounts": accounts, "summary": "\n".join(lines)}
+
+        if action == "history":
+            events = filter_events(lambda e: e.get("event_type") != "test")
+            lines = [f"最近微博签到/检测记录（共 {len(events)} 条）："]
+            if not events:
+                lines.append("暂无记录。")
+            for ev in events:
+                who = ev.get("account") or "未知账号"
+                label = ev.get("event_label") or ev.get("event_type")
+                extra = ""
+                if ev.get("event_type") in {"checkin_success", "checkin_failed"}:
+                    extra = f"（共{ev.get('total',0)}｜新签{ev.get('success',0)}｜已签{ev.get('done_before',0)}｜失败{ev.get('failed_count',0)}）"
+                    if ev.get("failed_details"):
+                        extra += " 失败：" + "；".join(ev["failed_details"][:4])
+                elif ev.get("status_text"):
+                    extra = "：" + str(ev["status_text"])
+                lines.append(f"- [{ev['time']}] {who}｜{label}{extra}")
+            return {"ok": True, "today": today_iso, "records": events, "summary": "\n".join(lines)}
+
+        # overview 或 account
+        recent = filter_events(lambda e: e.get("event_type") != "test")[: min(limit, 8)]
+        lines = [f"微博超话签到总览（北京时间 {current.strftime('%Y-%m-%d %H:%M')}）："]
+        if not accounts:
+            lines.append("目前还没有收到任何微博签到推送记录，请确认 wb.thpvip.com 的 Webhook 已填好并触发过签到。")
+        else:
+            for a in accounts:
+                today_tag = "今日已签" if a.get("checked_in_today") else "今日未签"
+                c_status = EVENT_LABELS.get(a.get("last_checkin_status", ""), "未签到")
+                l_status = EVENT_LABELS.get(a.get("last_login_status", ""), "未检测")
+                part = (
+                    f"- {a['account']}：{today_tag}｜最近签到：{c_status}"
+                    f"（{a.get('last_checkin_at', '无')}，共{a.get('last_total', 0)}/新签{a.get('last_success', 0)}/已签{a.get('last_done_before', 0)}/失败{a.get('last_failed_count', 0)}）"
+                    f"｜连签 {a.get('streak_days', 0)} 天（累计 {a.get('total_checkin_days', 0)} 天）"
+                    f"｜登录：{l_status}"
+                )
+                if a.get("last_failed_details"):
+                    part += "｜失败明细：" + "；".join(a["last_failed_details"][:5])
+                if a.get("last_login_status") == "login_expired" and a.get("last_login_text"):
+                    part += f"（{a['last_login_text']}）"
+                lines.append(part)
+        if recent:
+            lines.append("最近动态：")
+            for ev in recent[:5]:
+                who = ev.get("account") or "系统"
+                lines.append(f"  • [{ev['time']}] {who} - {ev.get('event_label', ev.get('event_type'))}")
+        return {
+            "ok": True,
+            "today": today_iso,
+            "panel_url": self.settings.get("panel_url", ""),
+            "accounts": accounts,
+            "recent": recent,
+            "summary": "\n".join(lines),
+        }

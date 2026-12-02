@@ -1,5 +1,5 @@
-# DeepSeek Harness + qfish（QQ 群聊独立隔离实例）
-# 复用现有 maibot-qq 的 SnowLuma（容器内 ws://snowluma:13001），与 /opt/dsh 完全隔离
+# DeepSeek Harness + qfish + weibo-notify（QQ 群聊与微博签到推送/AI查询）
+# 复用现有 maibot-qq 的 SnowLuma（ws://snowluma:13001）与 weibo-checkin 的内网 maibot-notify
 name: dsh-qq
 
 services:
@@ -13,6 +13,9 @@ services:
     init: true
     environment:
       TZ: Asia/Shanghai
+      ONE_BOT_CONSOLE_HOST: 0.0.0.0
+      ONE_BOT_DATA_DIR: /data/home/profiles/web/onebot-data
+      WEIBO_NOTIFY_API_URL: http://weibo-notify:18788
       DSH_QQ_HOST_PORT: ${DSH_QQ_HOST_PORT:-3082}
       DSH_QQ_DOMAIN: ${DSH_QQ_DOMAIN:-}
     volumes:
@@ -21,7 +24,7 @@ services:
       # 独立空工作区：不挂载宿主机任何项目目录
       - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/workspace:/workspace
     ports:
-      # 只发布到本机回环地址；可通过 SSH 隧道或主机 nginx 反代访问
+      # 只发布到本机回环地址；可通过主机 nginx 反代或 SSH 隧道访问
       - "127.0.0.1:${DSH_QQ_HOST_PORT:-3082}:3081"
       - "127.0.0.1:${QFISH_CONSOLE_PORT:-3083}:8090"
     networks:
@@ -33,7 +36,47 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  weibo-notify:
+    build:
+      context: ./weibo-notify
+    image: dsh-qq-weibo-notify:local
+    restart: unless-stopped
+    init: true
+    environment:
+      TZ: Asia/Shanghai
+      ONEBOT_WS_URL: ${ONEBOT_WS_URL:-ws://snowluma:13001}
+      ONEBOT_ACCESS_TOKEN: ${ONEBOT_ACCESS_TOKEN:-}
+      DSH_CREDENTIALS_PATH: /dsh-home/.credentials.yaml
+      WEIBO_NOTIFY_DATA_DIR: /data
+      WEIBO_NOTIFY_ADMIN_PASSWORD: ${WEIBO_NOTIFY_ADMIN_PASSWORD:?请在 .env 中设置 WEIBO_NOTIFY_ADMIN_PASSWORD}
+      WEIBO_PANEL_URL: ${WEIBO_PANEL_URL:-https://wb.thpvip.com}
+    volumes:
+      - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/weibo-notify:/data
+      # 只读复用 .credentials.yaml 中的 ONEBOT_ACCESS_TOKEN，无需重复拷贝
+      - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/home:/dsh-home:ro
+    ports:
+      # 网页配置面板（仅监听本机回环，由主机 nginx 反代）；18788 仅供内网 Webhook 与 AI 查询使用
+      - "127.0.0.1:${WEIBO_NOTIFY_WEB_PORT:-18789}:18789"
+    networks:
+      - default
+      - snowluma
+      - maibot_notify
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18788/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
 networks:
   snowluma:
     external: true
     name: ${SNOWLUMA_NETWORK:-maibot-qq_default}
+  maibot_notify:
+    external: true
+    name: ${WEIBO_NOTIFY_NETWORK:-maibot-notify}

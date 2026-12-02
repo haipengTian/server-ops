@@ -1,76 +1,57 @@
-# DeepSeek Harness + qfish（QQ 群聊独立实例）
+# DeepSeek Harness + qfish + 微博签到推送（QQ 群聊独立实例）
 
-独立隔离的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) + [qfish](https://github.com/hyun20202023-ui/dsh-qfish) 部署：复用服务器上已运行的 `maibot-qq` 中的 **SnowLuma（OneBot v11 `13001`）**，通过**分群白名单**在测试群/朋友群试玩 DSH 拟人群友，不影响现有的糯糯（MaiBot）和干活用的 `/opt/dsh`。
+独立隔离的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) + [qfish](https://github.com/hyun20202023-ui/dsh-qfish) + `weibo-notify` 部署：复用服务器上已运行的 `maibot-qq` 中的 **SnowLuma（OneBot v11 `13001`）**，并与 `weibo-checkin`（`wb.thpvip.com`）联动，实现：
+
+1. **QQ 拟人聊天**（`dsh-qq` + `qfish`）：人设、情绪、记忆、表情包、黑话、识图、B 站看视频。
+2. **微博签到自动推送**（`weibo-notify`）：接收 `wb.thpvip.com` 的企微 Webhook，无论签到成功、失败还是登录失效，按网页配置的规则推送到指定 QQ 群或 QQ 个人，并统计连续签到天数。
+3. **QQ 内向 AI 查询微博签到**（`dsh-weibo-query` 插件）：在 QQ 群或私聊直接问 AI「今天微博签到了吗 / 谁失败了 / 连签几天了」，AI 自动调用工具查真实记录并按人设回复。
 
 ```text
-                      ┌──► maibot（糯糯）  ──► 原有群 + 私聊
-QQ 小号 ──► SnowLuma ─┤  (ws://snowluma:13001，容器内网 maibot-qq_default)
-                      └──► dsh-qq（qfish） ──► 只放行测试群 / 新朋友群（关闭私聊）
+wb.thpvip.com (weibo-checkin)
+   │  WeCom Webhook (内网 maibot-notify: http://weibo-notify:18788/webhook/wecom?token=...)
+   ▼
+weibo-notify ──► SnowLuma (ws://snowluma:13001) ──► 推送到网页配置的 QQ 群 / 私聊
+   ▲
+   │  内网只读查询 (/api/ai/query)
+dsh-qq (qfish + dsh-weibo-query) ◄──► SnowLuma ◄──► QQ 群 / 私聊对话与 AI 查询
 ```
 
-## 隔离与安全边界
+## 端口与数据目录
 
-- **与 `/opt/dsh` 隔离**：独立数据目录 `/opt/dsh-qq/home` 与空工作区 `/opt/dsh-qq/workspace`，不挂载宿主机任何项目目录。
-- **与 `maibot-qq` 隔离**：仅加入 `maibot-qq_default` 网络连接 `ws://snowluma:13001`，不挂载 `/opt/maibot-qq`；默认 `respondToPrivate: false` + 群白名单，确保和糯糯不抢话。
-- **仅监听 `127.0.0.1`**：DSH 管理页（`3082`）和 qfish 控制台（`3083`）默认只绑定本机回环地址，通过 SSH 隧道访问（需要域名时再用仓库公共 `nginx/add-site.sh` 挂反代）。
-- **费用控制**：建议在中转站单独开一个带每日额度上限的 API Key 填给本实例。
+| 组件 | 本机回环端口 | 建议域名 | 数据目录 |
+|---|---|---|---|
+| DSH 管理页 | `127.0.0.1:3082` | `dshqq.thpvip.com` | `/opt/dsh-qq/home` |
+| qfish 控制台 | `127.0.0.1:3083` | `qfish.thpvip.com` | `/opt/dsh-qq/home/profiles/web/onebot-data` |
+| 微博推送配置面板 | `127.0.0.1:18789` | `wbnotify.thpvip.com` | `/opt/dsh-qq/weibo-notify` |
 
-## 部署步骤
-
-都用 `root` 在服务器上执行（先确保 `maibot-qq` 的 `snowluma` 容器正在运行）：
+## 部署 / 升级
 
 ```bash
 cd /opt/server-ops/dsh-qq
-./install.sh          # 构建镜像（含 ffmpeg）、启动容器并自动安装 qfish
-./setup-config.sh     # 生成配置模板并检查权限
+./install.sh          # 首次部署（构建镜像、启动 dsh-qq 与 weibo-notify、自动装插件）
+# 已有实例拉取新代码后执行：
+./update.sh           # 重新构建、自动生成微博面板密码并安装 dsh-weibo-query
 ```
 
-按 `./setup-config.sh` 的提示编辑两个文件：
+## 接入微博签到面板（`wb.thpvip.com`）
 
-| 文件（服务器上） | 填什么 |
-|---|---|
-| `/opt/dsh-qq/home/profiles/web/cordis.patch.yml` | 中转地址、模型 ID（`llm-pi-ai` 和 `agent-default-model` 两处都要改）、测试群号 `groupIds`；若 SnowLuma 设了 token 则把 `accessTokenRef` 改为 `ONEBOT_ACCESS_TOKEN` |
-| `/opt/dsh-qq/home/.credentials.yaml` | 独立限额的 `RELAY_API_KEY`（以及可选的 `ONEBOT_ACCESS_TOKEN`） |
-
-> **如何确认 SnowLuma 有没有设 OneBot token？**
-> 查看现有适配器配置里的 `token` 字段（如果非空就需要填进 `ONEBOT_ACCESS_TOKEN`）：
-> `grep -i token /opt/maibot-qq/runtime/plugins/snowluma-adapter/config.toml`
-
-填完后校验、重启并获取控制台地址：
-
-```bash
-./setup-config.sh               # 确认全部 ✅ 通过
-docker compose restart dsh-qq   # 让配置生效
-./console-url.sh                # 打印 SSH 隧道命令、qfish 控制台地址和 DSH 登录地址
-```
-
-## 分群白名单注意事项（避免和糯糯打架）
-
-1. 先拉一个**测试群**，把小号拉进去。
-2. 确认这个测试群的群号**只在 `/opt/dsh-qq/home/profiles/web/cordis.patch.yml` 的 `groupIds` 里**，**不要**放进糯糯（`maimai.thpvip.xyz`）的群聊放行名单里。
-3. 模板里默认已设为：
-   - `respondToPrivate: false`（私聊继续归糯糯）
-   - `userAccessMode: blocklist` + `userIds: []`（白名单群里的所有朋友都能正常对话）
-   - `groupAccessMode: allowlist`（只响应 `groupIds` 里的群）
-
-## 打开 qfish 控制台调人设与行为
-
-按 `./console-url.sh` 打印的命令在本地 Windows PowerShell 建好 SSH 隧道后，打开浏览器访问 `http://127.0.0.1:3083/?t=<令牌>`：
-
-- **确认连通**：在控制台状态 /「运行日志」里看 OneBot 是否已连接上 `ws://snowluma:13001`。
-- **调人设**：在「人设 / 肥鱼底色」里直接改 markdown 人设，保存即生效。
-- **调接话频率与成本**：在「配置 → 参数」里调接话概率、回复条数上限、会话轮换轮次（建议群聊调到 `15~20` 轮以控制 Token 开销）和 B 站视频时长上限。
-
-> 如果后续想给控制台配 HTTPS 域名，可直接复用仓库的公共 nginx 工具：
-> `bash /opt/server-ops/nginx/add-site.sh --domain qfish.thpvip.xyz --upstream http://127.0.0.1:3083 --email 你的邮箱`
-
-## 排查与回退
-
-| 现象 | 处理 |
-|---|---|
-| 启动报找不到网络 `maibot-qq_default` | 确认 `maibot-qq` 已启动；运行 `docker network ls` 核对实际网络名后改 `.env` 的 `SNOWLUMA_NETWORK` |
-| 日志报 OneBot 鉴权失败（401/403） | SnowLuma 13001 配置了 token：把 `cordis.patch.yml` 的 `accessTokenRef` 设为 `ONEBOT_ACCESS_TOKEN`，并在 `.credentials.yaml` 的 `refs` 下填入相同值后重启 |
-| SnowLuma 13001 只允许单客户端连接导致断连 | 打开 SnowLuma WebUI（`15099`）新增第二个 OneBot v11 WebSocket 服务端（例如端口 `13002`，消息格式 `array`），把 `cordis.patch.yml` 的 `url` 改为 `ws://snowluma:13002` 后重启 |
-| 群里 `@` 它不回、日志显示 `blocked` | ① 检查 `agent-default-model` 是否和 `llm-pi-ai` 里的模型 ID 一致；② 若 DSH 把会话标为归档，停容器后清理 `/opt/dsh-qq/home/storages/workspace.json` 里 `archivedSessionIds` 中 `onebot:` 开头的条目再启动 |
-| 升级到 DSH 0.2.2+ 后不回消息 | 确认 `agent-default-model` 下**没有**写 `reasoningEffort` |
-| 不玩了想彻底卸载 | `docker compose down`，按需删 `/opt/dsh-qq`；对现有 `maibot-qq` 和 `/opt/dsh` 零影响 |
+1. **为微博推送配置页配 HTTPS 域名**（DNS 先加 `wbnotify.thpvip.com` 的 A 记录）：
+   ```bash
+   bash /opt/server-ops/nginx/add-site.sh \
+     --domain wbnotify.thpvip.com \
+     --upstream http://127.0.0.1:18789 \
+     --email 你的邮箱
+   ```
+2. **查看自动生成的登录密码**（切勿分享）：
+   ```bash
+   grep WEIBO_NOTIFY_ADMIN_PASSWORD /opt/server-ops/dsh-qq/.env
+   ```
+3. **打开 `https://wbnotify.thpvip.com` 登录**：
+   - 在 **「推送路由」** 里添加规则（例如：账号 `*`，事件选 `签到结果（成功+失败）` 或 `全部事件`，目标选 QQ 群或 QQ 私聊并填群号/QQ 号）；
+   - 点击右上角 **「一键测试推送」** 确认对应 QQ 群/私聊能收到测试卡片；
+   - 切到 **「Webhook 与 AI 权限」**，点「复制」拿到 Webhook 地址（形如 `http://weibo-notify:18788/webhook/wecom?token=...`），也可以按需切换 AI 查询权限（全部可查 / 仅限白名单群和 QQ 号）。
+4. **填进微博签到面板（`https://wb.thpvip.com`）**：
+   - 打开 **设置 → 推送渠道 → 企业微信 Webhook**，粘贴刚才复制的地址；
+   - 勾选 **「签到成功」「签到失败」「检测登录失败」** 等需要的事件开关，保存后点 **「测试推送」**，确认 QQ 收到卡片即完成打通。
+5. **在 QQ 群或私聊问 AI**：
+   - 直接发「今天微博签到了吗」「查一下连签几天了」「最近有没有签到失败的超话」，AI 会自动调用 `weibo_checkin_query` 工具回答。

@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-weibo-query
+      name: 'dsh-weibo-query'
