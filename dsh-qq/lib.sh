@@ -18,7 +18,30 @@ load_env() {
   ensure_env_key WEIBO_NOTIFY_WEB_PORT 18789
   ensure_env_key WEIBO_NOTIFY_NETWORK maibot-notify
   ensure_env_key WEIBO_PANEL_URL https://wb.thpvip.com
+  ensure_env_key WEIBO_PANEL_API_URL http://weibo-checkin:8787
+  ensure_env_key WEIBO_PANEL_USER ""
+  ensure_env_key WEIBO_PANEL_PASSWORD ""
   ensure_env_key WEIBO_NOTIFY_ADMIN_PASSWORD ""
+
+  # 若本机存在 /opt/weibo-checkin/.env 且尚未同步面板账号密码，自动同步供 AI 主动实时查询（绝不打印密钥）
+  if [ -f /opt/weibo-checkin/.env ]; then
+    if grep -qE '^WEIBO_PANEL_USER=[[:space:]]*$' .env; then
+      local wb_u
+      wb_u="$(sed -nE 's/^PANEL_USER=(.+)$/\1/p' /opt/weibo-checkin/.env | head -1 | tr -d '\r')"
+      if [ -n "$wb_u" ]; then
+        sed -i "s|^WEIBO_PANEL_USER=.*|WEIBO_PANEL_USER=${wb_u}|" .env
+      fi
+    fi
+    if grep -qE '^WEIBO_PANEL_PASSWORD=[[:space:]]*$' .env; then
+      local wb_p
+      wb_p="$(sed -nE 's/^PANEL_PASSWORD=(.+)$/\1/p' /opt/weibo-checkin/.env | head -1 | tr -d '\r')"
+      if [ -n "$wb_p" ]; then
+        sed -i "s|^WEIBO_PANEL_PASSWORD=.*|WEIBO_PANEL_PASSWORD=${wb_p}|" .env
+        chmod 600 .env
+        echo "已自动同步同机 weibo-checkin 面板只读查询凭据到 .env（权限 600）"
+      fi
+    fi
+  fi
 
   if grep -qE '^WEIBO_NOTIFY_ADMIN_PASSWORD=[[:space:]]*$' .env; then
     local gen_pwd

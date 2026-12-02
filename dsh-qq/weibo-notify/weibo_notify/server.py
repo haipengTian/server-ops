@@ -18,6 +18,7 @@ from aiohttp import web
 
 from .formatter import format_events
 from .onebot import OneBotSender
+from .panel_client import WeiboPanelClient
 from .parser import ParsedEvent, parse_webhook_payload
 from .routing import RULE_EVENT_LABELS, TARGET_TYPE_LABELS, resolve_deliveries
 from .store import WeiboNotifyStore
@@ -54,9 +55,15 @@ def _verify_session(cookie_val: str, secret: str) -> bool:
 
 
 class WeiboNotifyApp:
-    def __init__(self, store: WeiboNotifyStore, sender: OneBotSender) -> None:
+    def __init__(
+        self,
+        store: WeiboNotifyStore,
+        sender: OneBotSender,
+        panel_client: WeiboPanelClient | None = None,
+    ) -> None:
         self.store = store
         self.sender = sender
+        self.panel_client = panel_client or WeiboPanelClient()
 
     async def _deliver_events(self, events: list[ParsedEvent]) -> tuple[list[ParsedEvent], list[dict[str, Any]]]:
         enriched = self.store.enrich_and_record_events(events)
@@ -157,7 +164,8 @@ class WeiboNotifyApp:
             limit = int(request.query.get("limit", "10"))
         except ValueError:
             limit = 10
-        data = self.store.query_for_ai(action=action, account=account, limit=limit)
+        live_panel = await self.panel_client.fetch_snapshot()
+        data = self.store.query_for_ai(action=action, account=account, limit=limit, live_panel=live_panel)
         return web.json_response(data)
 
     # ===== 管理端口 18789：网页配置界面 =====
@@ -219,13 +227,19 @@ class WeiboNotifyApp:
     async def handle_state(self, request: web.Request) -> web.Response:
         self._require_auth(request)
         settings = self.store.get_settings()
+        live_panel = await self.panel_client.fetch_snapshot()
         return web.json_response(
             {
                 "ok": True,
                 "settings": settings,
                 "webhook_url": f"http://weibo-notify:18788/webhook/wecom?token={settings['webhook_secret']}",
                 "rules": self.store.list_rules(),
-                "accounts": self.store.list_accounts_snapshot(),
+                "accounts": self.store.list_accounts_snapshot(live_panel=live_panel),
+                "live_panel": {
+                    "connected": bool(live_panel.get("connected")),
+                    "configured": bool(live_panel.get("configured")),
+                    "error": live_panel.get("error", ""),
+                },
                 "history": self.store.list_history(limit=50),
                 "meta": {
                     "event_labels": RULE_EVENT_LABELS,
@@ -326,7 +340,8 @@ async def main() -> None:
 
     store = WeiboNotifyStore(data_dir)
     sender = OneBotSender()
-    service = WeiboNotifyApp(store, sender)
+    panel_client = WeiboPanelClient()
+    service = WeiboNotifyApp(store, sender, panel_client)
 
     internal_runner = web.AppRunner(service.build_internal_app())
     admin_runner = web.AppRunner(service.build_admin_app())
@@ -338,11 +353,18 @@ async def main() -> None:
     await internal_site.start()
     await admin_site.start()
 
-    logger.info("weibo-notify 已启动: internal=0.0.0.0:%d, webui=0.0.0.0:%d, onebot=%s", internal_port, admin_port, sender.ws_url)
+    logger.info(
+        "weibo-notify 已启动: internal=0.0.0.0:%d, webui=0.0.0.0:%d, onebot=%s, panel_live=%s",
+        internal_port,
+        admin_port,
+        sender.ws_url,
+        panel_client.is_configured(),
+    )
     stop_event = asyncio.Event()
     try:
         await stop_event.wait()
     finally:
+        await panel_client.close()
         await internal_runner.cleanup()
         await admin_runner.cleanup()
 

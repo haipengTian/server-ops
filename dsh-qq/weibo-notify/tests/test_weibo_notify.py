@@ -119,6 +119,49 @@ class TestWeiboNotify(unittest.TestCase):
             self.assertTrue(store.is_ai_caller_allowed(group_id="555555", user_id="100001"))
             self.assertFalse(store.is_ai_caller_allowed(group_id="555555", user_id="999999"))
 
+    def test_live_panel_merge_without_webhook_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WeiboNotifyStore(tmp)
+            day = datetime(2026, 12, 2, 15, 30, tzinfo=SHANGHAI)
+            live_panel = {
+                "connected": True,
+                "configured": True,
+                "stats": {
+                    "accounts": 1,
+                    "checked_today": 1,
+                    "today_success": 6,
+                    "today_failed": 0,
+                    "expired": 0,
+                    "next_check": "2026-12-02 20:00",
+                },
+                "accounts": [
+                    {
+                        "account": "实时账号A",
+                        "remark": "",
+                        "uid": "12345",
+                        "last_checkin_at": "2026-12-02 08:01:00",
+                        "last_checkin_date": "2026-12-02",
+                        "last_checkin_status": "checkin_success",
+                        "last_trigger": "定时",
+                        "last_total": 6,
+                        "last_done_before": 0,
+                        "last_success": 6,
+                        "last_failed_count": 0,
+                        "last_failed_details": [],
+                        "last_login_at": "2026-12-02 14:00:00",
+                        "last_login_status": "login_ok",
+                        "last_login_text": "登录状态正常",
+                    }
+                ],
+                "logs": [{"time": "2026-12-02 08:01:00", "level": "checkin", "msg": "账号【实时账号A】签到完成"}],
+            }
+            overview = store.query_for_ai(action="overview", now=day, live_panel=live_panel)
+            self.assertTrue(overview["live_connected"])
+            self.assertIn("实时直连微博面板", overview["summary"])
+            self.assertIn("实时账号A", overview["summary"])
+            self.assertIn("今日已签", overview["summary"])
+            self.assertIn("新签6", overview["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

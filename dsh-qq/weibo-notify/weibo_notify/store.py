@@ -314,14 +314,49 @@ class WeiboNotifyStore:
             self._save_locked()
             return rec.to_dict()
 
-    def list_accounts_snapshot(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    def list_accounts_snapshot(
+        self,
+        *,
+        now: datetime | None = None,
+        live_panel: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         today = (now or now_shanghai()).date()
         today_iso = today.isoformat()
+        live_by_name: dict[str, dict[str, Any]] = {}
+        if isinstance(live_panel, dict) and live_panel.get("connected"):
+            for item in live_panel.get("accounts") or []:
+                if isinstance(item, dict) and item.get("account"):
+                    live_by_name[str(item["account"]).strip()] = item
+
         with self._lock:
-            names = sorted(set(self.accounts.keys()) | set(self.streaks.keys()))
+            names = sorted(set(self.accounts.keys()) | set(self.streaks.keys()) | set(live_by_name.keys()))
             result: list[dict[str, Any]] = []
             for name in names:
                 snap = dict(self.accounts.get(name) or {"account": name})
+                live = live_by_name.get(name)
+                if live:
+                    for key in (
+                        "remark",
+                        "uid",
+                        "last_checkin_at",
+                        "last_checkin_date",
+                        "last_checkin_status",
+                        "last_trigger",
+                        "last_total",
+                        "last_done_before",
+                        "last_success",
+                        "last_failed_count",
+                        "last_failed_details",
+                        "last_login_at",
+                        "last_login_status",
+                        "last_login_text",
+                    ):
+                        val = live.get(key)
+                        if val is not None and val != "":
+                            snap[key] = val
+                        elif key in {"last_total", "last_done_before", "last_success", "last_failed_count", "last_failed_details"}:
+                            snap[key] = val
+                    snap["source"] = "live_panel"
                 active_streak, total_days = get_active_streak(self.streaks, name, today)
                 rec = self.streaks.get(name)
                 snap["account"] = name
@@ -358,16 +393,24 @@ class WeiboNotifyStore:
         account: str = "",
         limit: int = 10,
         now: datetime | None = None,
+        live_panel: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         current = now or now_shanghai()
         today_iso = current.date().isoformat()
         limit = max(1, min(int(limit or 10), 30))
-        accounts = self.list_accounts_snapshot(now=current)
+        live_ok = isinstance(live_panel, dict) and bool(live_panel.get("connected"))
+        live_stats = (live_panel.get("stats") or {}) if live_ok else {}
+        live_logs = (live_panel.get("logs") or []) if live_ok else []
+        accounts = self.list_accounts_snapshot(now=current, live_panel=live_panel)
         history = self.list_history(limit=80)
         q_acc = account.strip().casefold()
 
         if q_acc:
-            accounts = [a for a in accounts if q_acc in str(a.get("account", "")).casefold()]
+            accounts = [
+                a for a in accounts
+                if q_acc in str(a.get("account", "")).casefold()
+                or q_acc in str(a.get("remark", "")).casefold()
+            ]
 
         def filter_events(predicate) -> list[dict[str, Any]]:
             matched: list[dict[str, Any]] = []
@@ -383,54 +426,88 @@ class WeiboNotifyStore:
 
         if action == "failures":
             events = filter_events(lambda e: e.get("event_type") in {"checkin_failed", "login_expired"})
-            lines = [f"微博签到/登录异常记录（最近 {len(events)} 条，当前日期 {today_iso}）："]
-            if not events:
-                lines.append("暂无失败或登录失效记录。")
-            for ev in events:
-                who = ev.get("account") or "未知账号"
-                label = ev.get("event_label") or ev.get("event_type")
-                detail = "；".join(ev.get("failed_details") or []) or ev.get("status_text") or ""
-                lines.append(
-                    f"- [{ev['time']}] {who}｜{label}"
-                    + (f"｜成功{ev.get('success',0)}/失败{ev.get('failed_count',0)}" if ev.get("event_type") == "checkin_failed" else "")
-                    + (f"｜{detail}" if detail else "")
-                )
-            return {"ok": True, "today": today_iso, "records": events, "summary": "\n".join(lines)}
+            live_issues = [
+                a for a in accounts
+                if a.get("last_login_status") == "login_expired" or int(a.get("last_failed_count") or 0) > 0
+            ]
+            lines = [f"微博签到/登录异常记录（当前日期 {today_iso}）："]
+            if live_issues:
+                lines.append("当前面板实时异常：")
+                for a in live_issues:
+                    detail_parts = []
+                    if a.get("last_login_status") == "login_expired":
+                        detail_parts.append("登录已过期，需重新扫码")
+                    if a.get("last_failed_details"):
+                        detail_parts.append("失败超话：" + "；".join(a["last_failed_details"][:5]))
+                    elif int(a.get("last_failed_count") or 0) > 0:
+                        detail_parts.append(f"失败 {a.get('last_failed_count')} 个")
+                    lines.append(f"- {a['account']}｜" + "｜".join(detail_parts))
+            if events:
+                lines.append(f"历史异常推送（最近 {len(events)} 条）：")
+                for ev in events:
+                    who = ev.get("account") or "未知账号"
+                    label = ev.get("event_label") or ev.get("event_type")
+                    detail = "；".join(ev.get("failed_details") or []) or ev.get("status_text") or ""
+                    lines.append(
+                        f"- [{ev['time']}] {who}｜{label}"
+                        + (f"｜成功{ev.get('success',0)}/失败{ev.get('failed_count',0)}" if ev.get("event_type") == "checkin_failed" else "")
+                        + (f"｜{detail}" if detail else "")
+                    )
+            if not live_issues and not events:
+                lines.append("目前所有账号均无签到失败或登录失效记录。")
+            return {"ok": True, "today": today_iso, "live_connected": live_ok, "live_issues": live_issues, "records": events, "summary": "\n".join(lines)}
 
         if action == "streaks":
             lines = [f"微博超话连签统计（{today_iso}）："]
             if not accounts:
-                lines.append("暂无已记录的微博账号。")
+                lines.append("暂无微博账号。")
             for a in accounts:
                 today_tag = "今日已签" if a.get("checked_in_today") else "今日未签"
                 lines.append(
                     f"- {a['account']}：连续 {a.get('streak_days', 0)} 天（累计 {a.get('total_checkin_days', 0)} 天）｜{today_tag}"
                 )
-            return {"ok": True, "today": today_iso, "accounts": accounts, "summary": "\n".join(lines)}
+            return {"ok": True, "today": today_iso, "live_connected": live_ok, "accounts": accounts, "summary": "\n".join(lines)}
 
         if action == "history":
             events = filter_events(lambda e: e.get("event_type") != "test")
-            lines = [f"最近微博签到/检测记录（共 {len(events)} 条）："]
-            if not events:
+            lines = [f"最近微博签到/检测记录："]
+            if events:
+                for ev in events:
+                    who = ev.get("account") or "未知账号"
+                    label = ev.get("event_label") or ev.get("event_type")
+                    extra = ""
+                    if ev.get("event_type") in {"checkin_success", "checkin_failed"}:
+                        extra = f"（共{ev.get('total',0)}｜新签{ev.get('success',0)}｜已签{ev.get('done_before',0)}｜失败{ev.get('failed_count',0)}）"
+                        if ev.get("failed_details"):
+                            extra += " 失败：" + "；".join(ev["failed_details"][:4])
+                    elif ev.get("status_text"):
+                        extra = "：" + str(ev["status_text"])
+                    lines.append(f"- [{ev['time']}] {who}｜{label}{extra}")
+            if live_logs:
+                lines.append("面板实时日志：")
+                for lg in live_logs[: min(limit, 10)]:
+                    if q_acc and q_acc not in str(lg.get("msg", "")).casefold():
+                        continue
+                    lines.append(f"- [{lg.get('time', '')}] {lg.get('msg', '')}")
+            if not events and not live_logs:
                 lines.append("暂无记录。")
-            for ev in events:
-                who = ev.get("account") or "未知账号"
-                label = ev.get("event_label") or ev.get("event_type")
-                extra = ""
-                if ev.get("event_type") in {"checkin_success", "checkin_failed"}:
-                    extra = f"（共{ev.get('total',0)}｜新签{ev.get('success',0)}｜已签{ev.get('done_before',0)}｜失败{ev.get('failed_count',0)}）"
-                    if ev.get("failed_details"):
-                        extra += " 失败：" + "；".join(ev["failed_details"][:4])
-                elif ev.get("status_text"):
-                    extra = "：" + str(ev["status_text"])
-                lines.append(f"- [{ev['time']}] {who}｜{label}{extra}")
-            return {"ok": True, "today": today_iso, "records": events, "summary": "\n".join(lines)}
+            return {"ok": True, "today": today_iso, "live_connected": live_ok, "records": events, "panel_logs": live_logs, "summary": "\n".join(lines)}
 
         # overview 或 account
         recent = filter_events(lambda e: e.get("event_type") != "test")[: min(limit, 8)]
-        lines = [f"微博超话签到总览（北京时间 {current.strftime('%Y-%m-%d %H:%M')}）："]
+        source_tag = "实时直连微博面板" if live_ok else "本地推送记录"
+        lines = [f"微博超话签到总览（北京时间 {current.strftime('%Y-%m-%d %H:%M')}，数据源：{source_tag}）："]
+        if live_ok and live_stats:
+            next_c = live_stats.get("next_check") or ""
+            lines.append(
+                f"面板统计：共 {live_stats.get('accounts', len(accounts))} 个账号，"
+                f"今日已签 {live_stats.get('checked_today', 0)} 个，"
+                f"今日已签超话 {live_stats.get('today_success', 0)} 个，失败 {live_stats.get('today_failed', 0)} 个，"
+                f"登录过期 {live_stats.get('expired', 0)} 个"
+                + (f"，下次检测 {next_c}" if next_c else "")
+            )
         if not accounts:
-            lines.append("目前还没有收到任何微博签到推送记录，请确认 wb.thpvip.com 的 Webhook 已填好并触发过签到。")
+            lines.append("微博面板里目前还没有添加任何微博账号（请先在 wb.thpvip.com 扫码添加账号）。")
         else:
             for a in accounts:
                 today_tag = "今日已签" if a.get("checked_in_today") else "今日未签"
@@ -438,7 +515,7 @@ class WeiboNotifyStore:
                 l_status = EVENT_LABELS.get(a.get("last_login_status", ""), "未检测")
                 part = (
                     f"- {a['account']}：{today_tag}｜最近签到：{c_status}"
-                    f"（{a.get('last_checkin_at', '无')}，共{a.get('last_total', 0)}/新签{a.get('last_success', 0)}/已签{a.get('last_done_before', 0)}/失败{a.get('last_failed_count', 0)}）"
+                    f"（{a.get('last_checkin_at') or '无'}，共{a.get('last_total', 0)}/新签{a.get('last_success', 0)}/已签{a.get('last_done_before', 0)}/失败{a.get('last_failed_count', 0)}）"
                     f"｜连签 {a.get('streak_days', 0)} 天（累计 {a.get('total_checkin_days', 0)} 天）"
                     f"｜登录：{l_status}"
                 )
@@ -447,7 +524,11 @@ class WeiboNotifyStore:
                 if a.get("last_login_status") == "login_expired" and a.get("last_login_text"):
                     part += f"（{a['last_login_text']}）"
                 lines.append(part)
-        if recent:
+        if live_logs:
+            lines.append("面板最新日志：")
+            for lg in live_logs[:5]:
+                lines.append(f"  • [{lg.get('time', '')}] {lg.get('msg', '')}")
+        elif recent:
             lines.append("最近动态：")
             for ev in recent[:5]:
                 who = ev.get("account") or "系统"
@@ -455,6 +536,7 @@ class WeiboNotifyStore:
         return {
             "ok": True,
             "today": today_iso,
+            "live_connected": live_ok,
             "panel_url": self.settings.get("panel_url", ""),
             "accounts": accounts,
             "recent": recent,

@@ -50,6 +50,9 @@ services:
       WEIBO_NOTIFY_DATA_DIR: /data
       WEIBO_NOTIFY_ADMIN_PASSWORD: ${WEIBO_NOTIFY_ADMIN_PASSWORD:?请在 .env 中设置 WEIBO_NOTIFY_ADMIN_PASSWORD}
       WEIBO_PANEL_URL: ${WEIBO_PANEL_URL:-https://wb.thpvip.com}
+      WEIBO_PANEL_API_URL: ${WEIBO_PANEL_API_URL:-http://weibo-checkin:8787}
+      WEIBO_PANEL_USER: ${WEIBO_PANEL_USER:-}
+      WEIBO_PANEL_PASSWORD: ${WEIBO_PANEL_PASSWORD:-}
     volumes:
       - ${DSH_QQ_DATA_DIR:-/opt/dsh-qq}/weibo-notify:/data
       # 只读复用 .credentials.yaml 中的 ONEBOT_ACCESS_TOKEN，无需重复拷贝
