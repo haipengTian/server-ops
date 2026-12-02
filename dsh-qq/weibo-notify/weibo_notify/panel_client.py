@@ -11,6 +11,8 @@ import logging
 import os
 from typing import Any
 
+from urllib.parse import urlparse
+
 import aiohttp
 
 
@@ -64,14 +66,43 @@ class WeiboPanelClient:
 
     async def _login(self, session: aiohttp.ClientSession) -> None:
         url = f"{self.base_url}/api/auth/login"
-        async with session.post(url, json={"username": self.username, "password": self.password}) as resp:
-            if resp.status != 200:
+        body_payload = {"username": self.username, "password": self.password}
+
+        candidates: list[dict[str, str]] = [
+            {
+                "Origin": self.base_url,
+                "Referer": f"{self.base_url}/login",
+            }
+        ]
+        public_url = os.environ.get("WEIBO_PANEL_URL", "").strip().rstrip("/")
+        if public_url:
+            parsed = urlparse(public_url)
+            if parsed.scheme and parsed.netloc:
+                origin = f"{parsed.scheme}://{parsed.netloc}"
+                candidates.append(
+                    {
+                        "Host": parsed.netloc,
+                        "Origin": origin,
+                        "Referer": f"{origin}/login",
+                        "X-Forwarded-Proto": parsed.scheme,
+                        "X-Forwarded-Host": parsed.netloc,
+                    }
+                )
+
+        last_err = ""
+        for headers in candidates:
+            async with session.post(url, json=body_payload, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("ok"):
+                        self._authed = True
+                        return
+                    raise RuntimeError(f"登录微博面板被拒: {data.get('msg') or ''}")
                 body = await resp.text()
-                raise RuntimeError(f"登录微博面板失败 HTTP {resp.status}: {body[:120]}")
-            data = await resp.json()
-            if not data.get("ok"):
-                raise RuntimeError(f"登录微博面板被拒: {data.get('msg') or ''}")
-            self._authed = True
+                last_err = f"登录微博面板失败 HTTP {resp.status}: {body[:120]}"
+                if resp.status != 403:
+                    raise RuntimeError(last_err)
+        raise RuntimeError(last_err)
 
     async def _get_json(self, path: str) -> dict[str, Any]:
         session = await self._ensure_session()
