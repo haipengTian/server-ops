@@ -70,6 +70,7 @@ class WeiboPanelClient:
 
         candidates: list[dict[str, str]] = [
             {
+                "X-Requested-With": "WeiboPortal",
                 "Origin": self.base_url,
                 "Referer": f"{self.base_url}/login",
             }
@@ -81,6 +82,7 @@ class WeiboPanelClient:
                 origin = f"{parsed.scheme}://{parsed.netloc}"
                 candidates.append(
                     {
+                        "X-Requested-With": "WeiboPortal",
                         "Host": parsed.netloc,
                         "Origin": origin,
                         "Referer": f"{origin}/login",
@@ -109,11 +111,12 @@ class WeiboPanelClient:
         if not self._authed:
             await self._login(session)
         url = f"{self.base_url}{path}"
-        async with session.get(url) as resp:
+        headers = {"X-Requested-With": "WeiboPortal"}
+        async with session.get(url, headers=headers) as resp:
             if resp.status == 401:
                 self._authed = False
                 await self._login(session)
-                async with session.get(url) as retry:
+                async with session.get(url, headers=headers) as retry:
                     if retry.status != 200:
                         raise RuntimeError(f"请求 {path} 失败 HTTP {retry.status}")
                     return await retry.json()
