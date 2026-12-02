@@ -187,8 +187,15 @@
       </div>
 
       <div class="card">
-        <h2>排版与 QQ 内 AI 查询权限</h2>
+        <h2>主动查询微博面板（填你登录 wb.thpvip.com 的账号和密码）</h2>
+        <div class="sub" id="livePanelStatus" style="margin-bottom:10px;"></div>
         <form id="settingsForm" class="grid">
+          <label>wb.thpvip.com 登录用户名
+            <input name="panel_user" placeholder="如 admin 或你的登录用户名" />
+          </label>
+          <label>wb.thpvip.com 登录密码
+            <input name="panel_password" type="password" placeholder="留空表示保持原密码不变" />
+          </label>
           <label>QQ 推送排版风格
             <select name="style">
               <option value="card">卡片分隔风（推荐）</option>
@@ -212,7 +219,7 @@
           </label>
           <label style="justify-content:flex-end;">
             <span>&nbsp;</span>
-            <button class="primary" type="submit">保存设置</button>
+            <button class="primary" type="submit">保存并测试连接</button>
           </label>
         </form>
       </div>
@@ -312,7 +319,14 @@ function render() {
 
   // Settings
   $('#webhookUrlBox').textContent = STATE.webhook_url;
+  const lp = STATE.live_panel || {};
+  $('#livePanelStatus').innerHTML = lp.connected
+    ? '<span class="badge ok">已连通 wb.thpvip.com 实时查询</span>'
+    : `<span class="badge bad">未连通</span> ${esc(lp.error || '请填入 wb.thpvip.com 登录账号和密码后点击保存')}`;
   const f = $('#settingsForm');
+  f.panel_user.value = STATE.settings.panel_user || '';
+  f.panel_password.value = '';
+  f.panel_password.placeholder = STATE.settings.panel_password_set ? '已保存（留空则保持不变）' : '请输入 wb.thpvip.com 登录密码';
   f.style.value = STATE.settings.style || 'card';
   f.panel_url.value = STATE.settings.panel_url || '';
   f.ai_query_mode.value = STATE.settings.ai_query_mode || 'all';
@@ -425,9 +439,11 @@ $('#settingsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
   try {
-    await api('/api/settings', {
+    const res = await api('/api/settings', {
       method: 'POST',
       body: JSON.stringify({
+        panel_user: fd.get('panel_user'),
+        panel_password: fd.get('panel_password'),
         style: fd.get('style'),
         panel_url: fd.get('panel_url'),
         ai_query_mode: fd.get('ai_query_mode'),
@@ -435,7 +451,8 @@ $('#settingsForm').addEventListener('submit', async (e) => {
         ai_allowed_users: fd.get('ai_allowed_users'),
       }),
     });
-    toast('设置已保存');
+    const lp = res.live_panel || {};
+    toast(lp.connected ? `已保存并连上微博面板（查到 ${lp.account_count || 0} 个账号）` : ('设置已保存，但面板连接失败：' + (lp.error || '')));
     await loadState();
   } catch (err) { toast(err.message); }
 });

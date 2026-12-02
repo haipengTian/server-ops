@@ -60,6 +60,8 @@ class WeiboNotifyStore:
             "webhook_secret": os.environ.get("WEIBO_NOTIFY_WEBHOOK_SECRET", "").strip() or secrets.token_hex(24),
             "style": "card",
             "panel_url": os.environ.get("WEIBO_PANEL_URL", "https://wb.thpvip.com").strip() or "https://wb.thpvip.com",
+            "panel_user": os.environ.get("WEIBO_PANEL_USER", "").strip(),
+            "panel_password": os.environ.get("WEIBO_PANEL_PASSWORD", "").strip(),
             "ai_query_mode": "all",  # all | allowlist
             "ai_allowed_groups": [],
             "ai_allowed_users": [],
@@ -148,6 +150,10 @@ class WeiboNotifyStore:
                 self.settings["style"] = style
             if "panel_url" in patch:
                 self.settings["panel_url"] = str(patch["panel_url"] or "").strip().rstrip("/")
+            if "panel_user" in patch:
+                self.settings["panel_user"] = str(patch["panel_user"] or "").strip()
+            if "panel_password" in patch and str(patch["panel_password"] or "") != "":
+                self.settings["panel_password"] = str(patch["panel_password"])
             if "ai_query_mode" in patch:
                 mode = str(patch["ai_query_mode"] or "all").strip()
                 if mode not in {"all", "allowlist"}:

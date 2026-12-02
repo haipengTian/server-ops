@@ -146,6 +146,13 @@ class WeiboNotifyApp:
             }
         )
 
+    def _sync_panel_client(self) -> None:
+        s = self.store.get_settings()
+        self.panel_client.configure(
+            username=str(s.get("panel_user") or ""),
+            password=str(s.get("panel_password") or ""),
+        )
+
     async def handle_ai_query(self, request: web.Request) -> web.Response:
         group_id = request.query.get("caller_group_id", "").strip()
         user_id = request.query.get("caller_user_id", "").strip()
@@ -164,6 +171,7 @@ class WeiboNotifyApp:
             limit = int(request.query.get("limit", "10"))
         except ValueError:
             limit = 10
+        self._sync_panel_client()
         live_panel = await self.panel_client.fetch_snapshot()
         data = self.store.query_for_ai(action=action, account=account, limit=limit, live_panel=live_panel)
         return web.json_response(data)
@@ -224,14 +232,21 @@ class WeiboNotifyApp:
         resp.del_cookie(SESSION_COOKIE, path="/")
         return resp
 
+    def _public_settings(self, s: dict[str, Any]) -> dict[str, Any]:
+        out = dict(s)
+        out["panel_password_set"] = bool(out.get("panel_password"))
+        out.pop("panel_password", None)
+        return out
+
     async def handle_state(self, request: web.Request) -> web.Response:
         self._require_auth(request)
         settings = self.store.get_settings()
+        self._sync_panel_client()
         live_panel = await self.panel_client.fetch_snapshot()
         return web.json_response(
             {
                 "ok": True,
-                "settings": settings,
+                "settings": self._public_settings(settings),
                 "webhook_url": f"http://weibo-notify:18788/webhook/wecom?token={settings['webhook_secret']}",
                 "rules": self.store.list_rules(),
                 "accounts": self.store.list_accounts_snapshot(live_panel=live_panel),
@@ -255,10 +270,18 @@ class WeiboNotifyApp:
             updated = self.store.update_settings(body if isinstance(body, dict) else {})
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        self._sync_panel_client()
+        live_panel = await self.panel_client.fetch_snapshot()
         return web.json_response(
             {
                 "ok": True,
-                "settings": updated,
+                "settings": self._public_settings(updated),
+                "live_panel": {
+                    "connected": bool(live_panel.get("connected")),
+                    "configured": bool(live_panel.get("configured")),
+                    "error": live_panel.get("error", ""),
+                    "account_count": len(live_panel.get("accounts") or []),
+                },
                 "webhook_url": f"http://weibo-notify:18788/webhook/wecom?token={updated['webhook_secret']}",
             }
         )
