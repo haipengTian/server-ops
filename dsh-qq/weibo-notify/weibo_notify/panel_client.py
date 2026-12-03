@@ -237,6 +237,81 @@ class WeiboPanelClient:
             "source": "live_panel",
         }
 
+    def _normalize_run(self, r: dict[str, Any], acc_name_by_id: dict[str, str]) -> dict[str, Any] | None:
+        raw_id = r.get("id") if r.get("id") is not None else r.get("run_id")
+        acc_id = str(r.get("account_id") or "")
+        uid = str(r.get("uid") or "")
+        account = str(
+            r.get("account_nickname")
+            or r.get("account_name")
+            or r.get("nickname")
+            or r.get("account")
+            or acc_name_by_id.get(acc_id)
+            or acc_name_by_id.get(uid)
+            or uid
+            or ""
+        ).strip()
+        status = str(r.get("status") or "").strip().lower()
+        finished_at = _fmt_ts(r.get("finished_at") or r.get("completed_at") or r.get("ended_at"))
+        started_at = _fmt_ts(r.get("started_at") or r.get("created_at"))
+        run_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
+        if not run_id:
+            if not account or not (finished_at or started_at):
+                return None
+            run_id = f"ts:{account}:{finished_at or started_at}"
+
+        failed_raw = r.get("failed_details") or r.get("failed") or []
+        failed_details = [str(x) for x in failed_raw[:10]] if isinstance(failed_raw, list) else []
+        total = int(r.get("total_topics") or r.get("total") or 0)
+        done_before = int(r.get("already_signed") or r.get("done_before") or 0)
+        success = int(r.get("signed_count") or r.get("success_count") or r.get("success") or 0)
+        failed_count = int(
+            r.get("failed_count")
+            or len(failed_details)
+            or (failed_raw if isinstance(failed_raw, int) else 0)
+        )
+        if total == 0 and (done_before + success + failed_count) > 0:
+            total = done_before + success + failed_count
+
+        in_progress = status in {"pending", "queued", "running", "in_progress"} or (
+            not status and not finished_at
+        )
+        is_failed = failed_count > 0 or status in {"failed", "error", "partial", "expired"}
+        error_msg = str(r.get("error") or r.get("message") or r.get("summary") or "").strip()
+        if is_failed and not failed_details and error_msg:
+            failed_details = [error_msg]
+
+        return {
+            "run_id": run_id,
+            "raw_id": str(raw_id).strip() if raw_id is not None else "",
+            "account": account,
+            "status": status,
+            "in_progress": in_progress,
+            "is_failed": is_failed,
+            "trigger": str(r.get("trigger") or r.get("trigger_type") or "").strip(),
+            "total": total,
+            "done_before": done_before,
+            "success": success,
+            "failed_count": failed_count,
+            "failed_details": failed_details,
+            "finished_at": finished_at or started_at,
+        }
+
+    async def fetch_run_failed_details(self, raw_run_id: str) -> list[str]:
+        if not raw_run_id:
+            return []
+        async with self._lock:
+            data = await self._get_json(f"/api/runs/{raw_run_id}/topics", allow_error=True)
+        topics = _pick_list(data, "topics", "items", "records")
+        details: list[str] = []
+        for t in topics:
+            st = str(t.get("status") or "").strip().lower()
+            if st in {"failed", "error"} or t.get("ok") is False:
+                name = str(t.get("topic_name") or t.get("name") or t.get("title") or "未命名超话").strip()
+                msg = str(t.get("message") or t.get("error") or t.get("detail") or "签到失败").strip()
+                details.append(f"{name}：{msg}")
+        return details[:10]
+
     async def fetch_snapshot(self) -> dict[str, Any]:
         if not self.is_configured():
             return {"connected": False, "configured": False, "error": "请在「Webhook 与 AI 权限」填写 wb.thpvip.com 登录账号密码"}
@@ -271,6 +346,17 @@ class WeiboPanelClient:
 
         # 合并账号列表（管理员视角 /api/admin/maibot 的全量账号 + 当前用户 /api/accounts）
         raw_accounts = _pick_list(admin_maibot, "accounts") + _pick_list(acc_data, "accounts")
+        acc_name_by_id: dict[str, str] = {}
+        for raw in raw_accounts:
+            nm = str(
+                raw.get("nickname") or raw.get("screen_name") or raw.get("name") or raw.get("remark") or raw.get("uid") or ""
+            ).strip()
+            if nm:
+                if raw.get("id") is not None:
+                    acc_name_by_id[str(raw["id"])] = nm
+                if raw.get("uid"):
+                    acc_name_by_id[str(raw["uid"])] = nm
+
         seen_names: set[str] = set()
         accounts: list[dict[str, Any]] = []
         for raw in raw_accounts:
@@ -278,6 +364,14 @@ class WeiboPanelClient:
             if norm and norm["account"] not in seen_names:
                 seen_names.add(norm["account"])
                 accounts.append(norm)
+
+        normalized_runs: list[dict[str, Any]] = []
+        seen_rids: set[str] = set()
+        for r in runs_list:
+            nr = self._normalize_run(r, acc_name_by_id)
+            if nr and nr["run_id"] not in seen_rids:
+                seen_rids.add(nr["run_id"])
+                normalized_runs.append(nr)
 
         # 合并统计信息
         stats_src = admin_stats if isinstance(admin_stats, dict) and admin_stats else (stats_data if isinstance(stats_data, dict) else {})
@@ -316,6 +410,7 @@ class WeiboPanelClient:
             "connected": True,
             "configured": True,
             "accounts": accounts,
+            "runs": normalized_runs,
             "stats": stats,
             "logs": logs,
         }

@@ -53,6 +53,12 @@ class WeiboNotifyStore:
         self.streaks: dict[str, AccountStreak] = {}
         self.accounts: dict[str, dict[str, Any]] = {}
         self.history: list[dict[str, Any]] = []
+        self.poll_state: dict[str, Any] = {
+            "initialized": False,
+            "seen_run_ids": [],
+            "account_last_checkin": {},
+            "account_last_login": {},
+        }
         self._load()
 
     def _default_settings(self) -> dict[str, Any]:
@@ -117,6 +123,15 @@ class WeiboNotifyStore:
 
             raw_history = raw.get("history")
             self.history = list(raw_history)[:MAX_HISTORY] if isinstance(raw_history, list) else []
+
+            raw_poll = raw.get("poll_state")
+            if isinstance(raw_poll, dict):
+                self.poll_state = {
+                    "initialized": bool(raw_poll.get("initialized", False)),
+                    "seen_run_ids": [str(x) for x in (raw_poll.get("seen_run_ids") or [])][-500:],
+                    "account_last_checkin": dict(raw_poll.get("account_last_checkin") or {}),
+                    "account_last_login": dict(raw_poll.get("account_last_login") or {}),
+                }
             self._save_locked()
 
     def _save_locked(self) -> None:
@@ -127,6 +142,7 @@ class WeiboNotifyStore:
             "streaks": {k: v.to_dict() for k, v in self.streaks.items()},
             "accounts": self.accounts,
             "history": self.history[:MAX_HISTORY],
+            "poll_state": self.poll_state,
         }
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -379,6 +395,125 @@ class WeiboNotifyStore:
     def list_history(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:
             return list(self.history[: max(1, min(limit, MAX_HISTORY))])
+
+    def detect_new_panel_events(self, live_panel: dict[str, Any]) -> tuple[list[ParsedEvent], list[str]]:
+        """对比 weibo-portal 实时快照，找出新完成的签到任务和新增登录失效。
+
+        首次初始化时只记录基线，不补推历史旧记录，防止重启/升级刷屏。
+        返回: (待推送的 ParsedEvent 列表, 需补查失败明细的 raw_run_id 对应索引列表)
+        """
+        if not isinstance(live_panel, dict) or not live_panel.get("connected"):
+            return [], []
+
+        runs = [r for r in (live_panel.get("runs") or []) if isinstance(r, dict) and not r.get("in_progress")]
+        accounts = [a for a in (live_panel.get("accounts") or []) if isinstance(a, dict) and a.get("account")]
+
+        with self._lock:
+            seen_ids: list[str] = list(self.poll_state.get("seen_run_ids") or [])
+            seen_set = set(seen_ids)
+            last_checkins: dict[str, str] = dict(self.poll_state.get("account_last_checkin") or {})
+            last_logins: dict[str, str] = dict(self.poll_state.get("account_last_login") or {})
+
+            if not self.poll_state.get("initialized"):
+                for r in runs:
+                    rid = str(r.get("run_id") or "")
+                    if rid and rid not in seen_set:
+                        seen_ids.append(rid)
+                        seen_set.add(rid)
+                for a in accounts:
+                    name = str(a["account"])
+                    if a.get("last_checkin_at"):
+                        last_checkins[name] = str(a["last_checkin_at"])
+                    if a.get("last_login_status"):
+                        last_logins[name] = str(a["last_login_status"])
+                self.poll_state = {
+                    "initialized": True,
+                    "seen_run_ids": seen_ids[-500:],
+                    "account_last_checkin": last_checkins,
+                    "account_last_login": last_logins,
+                }
+                self._save_locked()
+                return [], []
+
+            new_events: list[ParsedEvent] = []
+            raw_ids_for_details: list[str] = []
+
+            if runs:
+                # 按旧到新顺序推送新完成的 run
+                for r in reversed(runs):
+                    rid = str(r.get("run_id") or "")
+                    if not rid or rid in seen_set:
+                        continue
+                    seen_ids.append(rid)
+                    seen_set.add(rid)
+                    ev_type = "checkin_failed" if r.get("is_failed") else "checkin_success"
+                    new_events.append(
+                        ParsedEvent(
+                            event_type=ev_type,
+                            title="微博超话签到异常" if ev_type == "checkin_failed" else "微博超话签到完成",
+                            raw_content="",
+                            account=str(r.get("account") or ""),
+                            trigger=str(r.get("trigger") or "自动签到"),
+                            total=int(r.get("total") or 0),
+                            done_before=int(r.get("done_before") or 0),
+                            success=int(r.get("success") or 0),
+                            failed_count=int(r.get("failed_count") or 0),
+                            failed_details=tuple(str(x) for x in (r.get("failed_details") or [])),
+                        )
+                    )
+                    raw_ids_for_details.append(str(r.get("raw_id") or "") if ev_type == "checkin_failed" and not r.get("failed_details") else "")
+            else:
+                # 若面板没有 runs 列表，回退到按账号 last_checkin_at 变化触发
+                for a in accounts:
+                    name = str(a["account"])
+                    cur_ts = str(a.get("last_checkin_at") or "")
+                    if cur_ts and cur_ts != last_checkins.get(name, ""):
+                        ev_type = "checkin_failed" if a.get("last_checkin_status") == "checkin_failed" else "checkin_success"
+                        new_events.append(
+                            ParsedEvent(
+                                event_type=ev_type,
+                                title="微博超话签到异常" if ev_type == "checkin_failed" else "微博超话签到完成",
+                                raw_content="",
+                                account=name,
+                                trigger=str(a.get("last_trigger") or "自动签到"),
+                                total=int(a.get("last_total") or 0),
+                                done_before=int(a.get("last_done_before") or 0),
+                                success=int(a.get("last_success") or 0),
+                                failed_count=int(a.get("last_failed_count") or 0),
+                                failed_details=tuple(str(x) for x in (a.get("last_failed_details") or [])),
+                            )
+                        )
+                        raw_ids_for_details.append("")
+
+            # 检测登录状态变为失效（仅在首次失效时告警，恢复正常后重置）
+            for a in accounts:
+                name = str(a["account"])
+                if a.get("last_checkin_at"):
+                    last_checkins[name] = str(a["last_checkin_at"])
+                cur_login = str(a.get("last_login_status") or "")
+                prev_login = last_logins.get(name, "")
+                if cur_login == "login_expired" and prev_login != "login_expired":
+                    new_events.append(
+                        ParsedEvent(
+                            event_type="login_expired",
+                            title="微博登录已失效",
+                            raw_content="",
+                            account=name,
+                            status_text=str(a.get("last_login_text") or "Cookie 登录已过期，请重新扫码登录"),
+                        )
+                    )
+                    raw_ids_for_details.append("")
+                if cur_login:
+                    last_logins[name] = cur_login
+
+            self.poll_state = {
+                "initialized": True,
+                "seen_run_ids": seen_ids[-500:],
+                "account_last_checkin": last_checkins,
+                "account_last_login": last_logins,
+            }
+            self._save_locked()
+            return new_events, raw_ids_for_details
 
     def is_ai_caller_allowed(self, group_id: str = "", user_id: str = "") -> bool:
         with self._lock:

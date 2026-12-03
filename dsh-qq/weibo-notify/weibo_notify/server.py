@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import hashlib
 import hmac
 import logging
@@ -152,6 +153,48 @@ class WeiboNotifyApp:
             username=str(s.get("panel_user") or ""),
             password=str(s.get("panel_password") or ""),
         )
+
+    async def poll_once(self) -> int:
+        """轮询一次 weibo-portal，发现新完成的签到或新失效登录立即按路由推送到 QQ。"""
+        self._sync_panel_client()
+        if not self.panel_client.is_configured():
+            return 0
+        live_panel = await self.panel_client.fetch_snapshot()
+        if not live_panel.get("connected"):
+            return 0
+        new_events, raw_ids = self.store.detect_new_panel_events(live_panel)
+        if not new_events:
+            return 0
+        hydrated: list[ParsedEvent] = []
+        for ev, raw_id in zip(new_events, raw_ids):
+            if raw_id:
+                try:
+                    details = await self.panel_client.fetch_run_failed_details(raw_id)
+                    if details:
+                        ev = replace(ev, failed_details=tuple(details))
+                except Exception:
+                    pass
+            hydrated.append(ev)
+        enriched, deliveries = await self._deliver_events(hydrated)
+        failed = [d for d in deliveries if not d.get("ok")]
+        logger.info(
+            "轮询检测到 %d 条新微博事件，推送 %d 个目标 (失败 %d)",
+            len(enriched),
+            len(deliveries),
+            len(failed),
+        )
+        return len(enriched)
+
+    async def run_poll_loop(self, interval_sec: int = 60) -> None:
+        await asyncio.sleep(5)
+        while True:
+            try:
+                await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("后台轮询 weibo-portal 异常: %s", exc)
+            await asyncio.sleep(max(15, interval_sec))
 
     async def handle_ai_query(self, request: web.Request) -> web.Response:
         group_id = request.query.get("caller_group_id", "").strip()
@@ -376,17 +419,24 @@ async def main() -> None:
     await internal_site.start()
     await admin_site.start()
 
+    poll_interval = int(os.environ.get("WEIBO_POLL_INTERVAL_SEC", "60"))
     logger.info(
-        "weibo-notify 已启动: internal=0.0.0.0:%d, webui=0.0.0.0:%d, onebot=%s, panel_live=%s",
+        "weibo-notify 已启动: internal=0.0.0.0:%d, webui=0.0.0.0:%d, onebot=%s, poll_interval=%ds",
         internal_port,
         admin_port,
         sender.ws_url,
-        panel_client.is_configured(),
+        poll_interval,
     )
+    poll_task = asyncio.create_task(service.run_poll_loop(poll_interval))
     stop_event = asyncio.Event()
     try:
         await stop_event.wait()
     finally:
+        poll_task.cancel()
+        try:
+            await poll_task
+        except asyncio.CancelledError:
+            pass
         await panel_client.close()
         await internal_runner.cleanup()
         await admin_runner.cleanup()

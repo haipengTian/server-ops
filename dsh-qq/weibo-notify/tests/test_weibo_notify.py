@@ -162,6 +162,42 @@ class TestWeiboNotify(unittest.TestCase):
             self.assertIn("今日已签", overview["summary"])
             self.assertIn("新签6", overview["summary"])
 
+    def test_panel_poll_seeds_baseline_and_detects_new_runs_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WeiboNotifyStore(tmp)
+            baseline = {
+                "connected": True,
+                "accounts": [
+                    {"account": "账号A", "last_checkin_at": "2026-12-02 09:00:00", "last_login_status": "login_ok"},
+                ],
+                "runs": [
+                    {"run_id": "101", "raw_id": "101", "account": "账号A", "status": "success", "in_progress": False, "is_failed": False, "total": 5, "done_before": 0, "success": 5, "failed_count": 0, "failed_details": []},
+                ],
+            }
+            # 1. 首次轮询建立基线，不补推旧记录
+            evs0, _ = store.detect_new_panel_events(baseline)
+            self.assertEqual(evs0, [])
+
+            # 2. 进行中的任务先不推；完成后 + 账号过期立即触发推送
+            next_snap = {
+                "connected": True,
+                "accounts": [
+                    {"account": "账号A", "last_checkin_at": "2026-12-03 09:00:00", "last_login_status": "login_expired", "last_login_text": "Cookie过期"},
+                ],
+                "runs": [
+                    {"run_id": "103", "raw_id": "103", "account": "账号B", "status": "running", "in_progress": True, "is_failed": False},
+                    {"run_id": "102", "raw_id": "102", "account": "账号A", "status": "partial", "in_progress": False, "is_failed": True, "trigger": "定时", "total": 5, "done_before": 1, "success": 3, "failed_count": 1, "failed_details": []},
+                    {"run_id": "101", "raw_id": "101", "account": "账号A", "status": "success", "in_progress": False, "is_failed": False, "total": 5, "done_before": 0, "success": 5, "failed_count": 0, "failed_details": []},
+                ],
+            }
+            evs1, raw_ids1 = store.detect_new_panel_events(next_snap)
+            self.assertEqual([e.event_type for e in evs1], ["checkin_failed", "login_expired"])
+            self.assertEqual(raw_ids1, ["102", ""])
+
+            # 3. 再次轮询同一快照完全幂等，不重复推送
+            evs2, _ = store.detect_new_panel_events(next_snap)
+            self.assertEqual(evs2, [])
+
 
 if __name__ == "__main__":
     unittest.main()
