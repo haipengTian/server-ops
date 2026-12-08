@@ -1,0 +1,8 @@
+name = "mail-center-cf-inbound"
+main = "worker.js"
+compatibility_date = "2025-04-01"
+
+[vars]
+MAIL_CENTER_WEBHOOK_URL = "https://mail.thpvip.xyz/api/v1/inbound/cf"
+
+# 使用 wrangler secret put INBOUND_WEBHOOK_SECRET 设置签名密钥，勿写入此文件。
