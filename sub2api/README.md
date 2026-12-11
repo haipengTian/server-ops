@@ -110,6 +110,25 @@ systemctl list-timers --all | grep -i certbot
 curl --fail https://proxy.thpvip.xyz/health
 ```
 
+### 防登录爆破（Nginx 限流 + Fail2ban 自动封 IP）
+
+`setup-nginx.sh` 已内置对 `/api/v1/auth/(login|login/2fa|register|send-verify-code|forgot-password|reset-password)` 的 IP 限流（`5r/m, burst=5`，返回 `429`，不影响 `/v1/*` 正常模型调用），并将独立访问日志写入 `/var/log/nginx/sub2api-access.log`。
+
+建议再启用 Fail2ban，在 5 分钟内累计触发 8 次 `401/403/429` 时自动通过防火墙封禁来源 IP（首次 1 小时，重复触发递增至 24 小时）：
+
+```bash
+# AlmaLinux 如尚未安装 fail2ban：
+dnf install -y epel-release && dnf install -y fail2ban fail2ban-firewalld
+
+cd /opt/server-ops/sub2api
+bash setup-nginx.sh
+bash setup-fail2ban.sh
+
+# 查看当前封禁状态 / 手动解封误封 IP：
+fail2ban-client status sub2api-auth
+# fail2ban-client set sub2api-auth unbanip <IP>
+```
+
 脚本安装独立站点与 WebSocket map，申请 webroot 证书，检查配置后重载 nginx。
 重载后最多进行 10 次本机 HTTPS 检查以等待新 worker 接管，始终验证证书并绕过代理环境变量；
 持续证书错误仍会失败并恢复配置，不会通过关闭证书校验继续部署。
