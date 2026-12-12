@@ -1,0 +1,29 @@
+services:
+  mydouyin-dl:
+    build: .
+    image: mydouyin-dl:local
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${MYDOUYIN_DL_PORT:-8096}:8096"
+    environment:
+      LISTEN_ADDR: ":8096"
+      GITHUB_REPO: "${GITHUB_REPO:-haipengTian/gpYule}"
+      PATH_PREFIX: "${PATH_PREFIX:-/mydouyin/}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:8096/healthz"]
+      interval: 20s
+      timeout: 6s
+      retries: 5
+      start_period: 10s

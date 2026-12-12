@@ -33,3 +33,4 @@ sudo bash nginx/add-site.sh --domain vpn.thpvip.xyz --upstream http://127.0.0.1:
 | 博客（anheyu-app 二开） | blog.thpvip.xyz | 8091 | [迁移部署](anheyu/)；[应用仓库](https://github.com/haipengTian/anheyu-app/tree/custom/deploy) |
 | Suiji 个人主页书签 | nav.thpvip.xyz | 3015 | [suiji/](suiji/) |
 | 星桥 VPN 客户门户（Remnawave） | v.thpvip.xyz | 3018 | [vpn-portal/](vpn-portal/) |
+| MyDouyin 更新加速镜像 | dl.thpvip.com | 8096 | [mydouyin-dl/](mydouyin-dl/) |
