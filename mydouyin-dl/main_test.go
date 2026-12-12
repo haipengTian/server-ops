@@ -136,3 +136,47 @@ func TestMirrorFollowsRedirectsAndStreamsServerSide(t *testing.T) {
 		t.Fatalf("disallowed status = %d, want 404", resp.StatusCode)
 	}
 }
+
+func TestLegacyMydouyinTVCompatAliasesForGpYule(t *testing.T) {
+	const sha = "906b88acf007cfb0dc112ac1b1bff5c0ca070e7813a6e07c2c369c3e83577784"
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest/download/SHA256SUMS":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, sha+"  gpYule-0.3.13-arm64-v8a.apk\n")
+		case "/releases/latest/download/gpYule-0.3.13-arm64-v8a.apk":
+			w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+			_, _ = io.WriteString(w, "GPYULE-APK-BYTES")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer github.Close()
+
+	mirror := httptest.NewServer(newMirrorHandler(github.URL+"/releases/latest/download/", "/mydouyin/", newMirrorClient(nil)))
+	defer mirror.Close()
+
+	// SHA256SUMS exposes both gpYule-0.3.13 and legacy alias mydouyin-tv-0.3.13.
+	resp, err := http.Get(mirror.URL + "/mydouyin/SHA256SUMS")
+	if err != nil {
+		t.Fatalf("GET SHA256SUMS: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	gotSums := string(body)
+	if !strings.Contains(gotSums, sha+"  gpYule-0.3.13-arm64-v8a.apk\n") ||
+		!strings.Contains(gotSums, sha+"  mydouyin-tv-0.3.13-arm64-v8a.apk\n") {
+		t.Fatalf("unexpected augmented SHA256SUMS:\n%s", gotSums)
+	}
+
+	// Legacy mydouyin-tv-0.3.13 APK request transparently serves gpYule-0.3.13 APK bytes.
+	resp, err = http.Get(mirror.URL + "/mydouyin/mydouyin-tv-0.3.13-arm64-v8a.apk")
+	if err != nil {
+		t.Fatalf("GET legacy APK: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "GPYULE-APK-BYTES" {
+		t.Fatalf("legacy APK status=%d body=%q", resp.StatusCode, string(body))
+	}
+}
