@@ -21,7 +21,7 @@ const (
 	defaultPathPrefix = "/mydouyin/"
 )
 
-var allowedAPKPattern = regexp.MustCompile(`^mydouyin-tv(-api22)?-[0-9]+\.[0-9]+\.[0-9]+-(arm64-v8a|armeabi-v7a|universal)\.apk$`)
+var allowedAPKPattern = regexp.MustCompile(`^(gpYule(-api22)?|mydouyin-tv(-api22)?)-[0-9]+\.[0-9]+\.[0-9]+-(arm64-v8a|armeabi-v7a|universal)\.apk$`)
 
 func isAllowedAsset(name string) bool {
 	if name == "" || strings.ContainsAny(name, `/\`) {

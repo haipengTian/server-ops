@@ -17,6 +17,8 @@ func TestAllowedAssets(t *testing.T) {
 		"mydouyin-tv-0.3.8-armeabi-v7a.apk",
 		"mydouyin-tv-0.3.8-universal.apk",
 		"mydouyin-tv-api22-0.3.8-arm64-v8a.apk",
+		"gpYule-0.3.11-arm64-v8a.apk",
+		"gpYule-0.3.11-universal.apk",
 	}
 	for _, name := range good {
 		if !isAllowedAsset(name) {
