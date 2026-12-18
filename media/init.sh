@@ -10,14 +10,13 @@ usage() {
   sudo bash media/init.sh [--mp-domain 域名] [--emby-domain 域名] [--email 邮箱]
 
 说明：
-  - 首次运行自动生成 media/.env 及随机 MP_SUPERUSER_PASSWORD、MP_API_TOKEN。
-  - 若未传入 --email，会自动尝试从本机 pansou/.env 复用 CERTBOT_EMAIL。
-  - 重复运行保留原密码和令牌；传入参数时仅更新对应域名或邮箱。
+  - 首次运行自动生成 media/.env，并尝试从本机 pansou/.env 复用 CERTBOT_EMAIL。
+  - MoviePilot v3 管理员账号与 API_TOKEN 在首次 Web 访问页面创建。
+  - 重复运行保留原配置；传入参数时仅更新对应域名或邮箱。
 EOF
 }
 
 require_root
-require_commands openssl
 lock_operation
 
 ARG_MP_DOMAIN=''
@@ -76,11 +75,6 @@ if [[ ! -e $ENV_FILE && ! -L $ENV_FILE ]]; then
   trap 'rm -f -- "$temp"' EXIT
   cp "$OPS_DIR/.env.example" "$temp"
 
-  mp_pass=$(openssl rand -hex 12)
-  mp_token=$(openssl rand -hex 32)
-  sed -i "s|^MP_SUPERUSER_PASSWORD=.*|MP_SUPERUSER_PASSWORD=${mp_pass}|" "$temp"
-  sed -i "s|^MP_API_TOKEN=.*|MP_API_TOKEN=${mp_token}|" "$temp"
-
   if [[ -z $ARG_EMAIL ]]; then
     if sibling_email=$(detect_sibling_email); then
       ARG_EMAIL=$sibling_email
@@ -106,7 +100,7 @@ fi
 
 load_env
 if [[ $created == true ]]; then
-  printf '已生成 media/.env（管理员 %s，密码与 API_TOKEN 已随机生成，可用 sudo grep ^MP_SUPERUSER media/.env 查看）。\n' "$MP_SUPERUSER"
+  printf '已生成 media/.env（MoviePilot v3 管理员账号与密码在首次打开 Web 页面时创建）。\n'
 fi
 printf '当前域名：MoviePilot=%s | Emby=%s | 证书邮箱=%s\n' \
   "$MP_DOMAIN" "$EMBY_DOMAIN" "${CERTBOT_EMAIL:-未设置}"

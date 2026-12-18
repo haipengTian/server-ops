@@ -19,7 +19,7 @@ sudo bash media/deploy.sh
 ```
 
 `deploy.sh` 会自动完成：
-1. 生成 `media/.env` 与强随机 `MP_SUPERUSER_PASSWORD` / `MP_API_TOKEN`（权限 `600`），并**自动复用本机 `pansou/.env` 的 `CERTBOT_EMAIL`**；
+1. 生成 `media/.env`（权限 `600`），并**自动复用本机 `pansou/.env` 的 `CERTBOT_EMAIL`**；
 2. 拉取镜像、创建 `/opt/media` 目录、启动 MoviePilot 与 Emby 并等待两者 HTTP 就绪；
 3. 自动检测域名 DNS 解析：已解析的域名直接调用 [公共 Nginx 工具](../nginx/README.md) 签发 HTTPS 证书并配置反代；尚未解析的会明确提示，后续补完 DNS 再跑一次 `sudo bash media/setup-nginx.sh` 即可。
 
@@ -29,11 +29,7 @@ sudo bash media/deploy.sh
 sudo bash media/deploy.sh --mp-domain mp.thpvip.com --emby-domain emby.thpvip.com --email 你的邮箱
 ```
 
-查看自动生成的 MoviePilot 管理员账号与密码：
-
-```bash
-sudo grep '^MP_SUPERUSER' media/.env
-```
+部署完成后，直接打开 `https://<MP_DOMAIN>` 在首次设置向导页面创建 MoviePilot v3 的超级管理员账号与密码。
 
 ---
 
@@ -86,7 +82,7 @@ sudo bash media/setup-nginx.sh
 
 ### 第三步：配置 MoviePilot
 
-打开 `https://<MP_DOMAIN>`，用 `media/.env` 中的管理员账号密码登录：
+打开 `https://<MP_DOMAIN>`，完成首次向导创建超级管理员并登录：
 1. **接入 Emby 媒体服务器**：
    - 设置 → 媒体服务器 → 添加 **Emby**
    - 服务器地址填容器内网地址：`http://emby:8096`

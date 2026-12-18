@@ -79,5 +79,4 @@ else
   printf '  sudo bash media/setup-nginx.sh\n'
 fi
 
-printf '\n查看 MoviePilot 初始登录密码：\n'
-printf '  sudo grep ^MP_SUPERUSER media/.env\n'
+printf '\n下一步：打开 https://%s 完成 MoviePilot v3 首次设置向导（创建超级管理员）。\n' "$MP_DOMAIN"

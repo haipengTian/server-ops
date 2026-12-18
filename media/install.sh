@@ -37,7 +37,7 @@ compose up -d
 wait_ready
 
 printf '\n部署就绪：\n'
-printf '  MoviePilot：http://127.0.0.1:%s （初始管理员 %s，密码见 media/.env）\n' "$MP_HOST_PORT" "$MP_SUPERUSER"
+printf '  MoviePilot：http://127.0.0.1:%s （首次打开网页按向导创建超级管理员）\n' "$MP_HOST_PORT"
 printf '  Emby      ：http://127.0.0.1:%s\n' "$EMBY_HOST_PORT"
 printf '\n下一步：\n'
 printf '  1. 为 %s 与 %s 添加指向本机公网 IP 的 DNS A 记录\n' "$MP_DOMAIN" "$EMBY_DOMAIN"

@@ -65,8 +65,7 @@ load_env() {
   done < "$ENV_FILE"
 
   for required in MP_IMAGE EMBY_IMAGE COMPOSE_PROJECT_NAME TZ MEDIA_DATA_DIR MEDIA_WAIT_SECONDS \
-    MP_HOST_PORT EMBY_HOST_PORT MP_DOMAIN EMBY_DOMAIN MP_MEM_LIMIT MP_CPUS EMBY_MEM_LIMIT EMBY_CPUS \
-    MP_SUPERUSER MP_SUPERUSER_PASSWORD MP_API_TOKEN; do
+    MP_HOST_PORT EMBY_HOST_PORT MP_DOMAIN EMBY_DOMAIN MP_MEM_LIMIT MP_CPUS EMBY_MEM_LIMIT EMBY_CPUS; do
     [[ ${seen[$required]+set} && -n ${!required} ]] || die "请填写 .env 中的 $required"
   done
 
@@ -91,10 +90,6 @@ load_env() {
   validate_cpus MP_CPUS "$MP_CPUS"
   validate_mem EMBY_MEM_LIMIT "$EMBY_MEM_LIMIT"
   validate_cpus EMBY_CPUS "$EMBY_CPUS"
-
-  [[ $MP_SUPERUSER =~ ^[A-Za-z0-9_.-]{3,32}$ ]] || die 'MP_SUPERUSER 需为 3-32 位字母/数字/._-'
-  [[ ${#MP_SUPERUSER_PASSWORD} -ge 12 ]] || die 'MP_SUPERUSER_PASSWORD 长度至少 12 位'
-  [[ ${#MP_API_TOKEN} -ge 16 ]] || die 'MP_API_TOKEN 长度至少 16 位'
   export CERTBOT_EMAIL=${CERTBOT_EMAIL:-}
 }
 

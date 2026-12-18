@@ -17,9 +17,6 @@ services:
       PUID: "0"
       PGID: "0"
       UMASK: "022"
-      SUPERUSER: ${MP_SUPERUSER:-admin}
-      SUPERUSER_PASSWORD: ${MP_SUPERUSER_PASSWORD:?先运行 init.sh 生成管理员密码}
-      API_TOKEN: ${MP_API_TOKEN:?先运行 init.sh 生成 API 令牌}
     mem_limit: ${MP_MEM_LIMIT:-1536m}
     cpus: ${MP_CPUS:-2}
     pids_limit: 512
