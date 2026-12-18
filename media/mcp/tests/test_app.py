@@ -21,28 +21,18 @@ def test_rank_pansou_results_filters_junk_and_sorts():
     assert ranked[1]["url"].endswith("good1080?password=2222")
 
 
-def test_parse_mikan_search_and_rss():
-    sample_html = '''
-    <ul class="list-inline an-ul">
-      <li>
-        <a href="/Home/Bangumi/3521" target="_blank">
-          <div class="an-info"><div class="an-text" title="葬送的芙莉莲 第二季">葬送的芙莉莲 第二季</div></div>
-        </a>
-      </li>
-    </ul>
-    '''
-    bangumis = mod.parse_mikan_search_html(sample_html)
-    assert len(bangumis) == 1
-    assert bangumis[0]["bangumi_id"] == "3521"
-    assert bangumis[0]["title"] == "葬送的芙莉莲 第二季"
-
+def test_parse_mikan_rss_and_filters():
     sample_rss = '''<?xml version="1.0" encoding="utf-8"?>
     <rss version="2.0">
       <channel>
         <item>
-          <title>[LoliHouse] Frieren - 01 [WebRip 1080p][简日内封]</title>
+          <title>【喵萌奶茶屋】[葬送的芙莉莲][29-38][1080p][简日双语]</title>
           <link>https://mikanani.me/Home/Episode/0123456789abcdef0123456789abcdef01234567</link>
-          <enclosure type="application/x-bittorrent" url="https://mikanani.me/Download/20261218/0123456789abcdef0123456789abcdef01234567.torrent" />
+          <torrent xmlns="https://mikanani.me/0.1/">
+            <contentLength>8160437760</contentLength>
+            <pubDate>2026-10-17T23:42:00</pubDate>
+          </torrent>
+          <enclosure type="application/x-bittorrent" length="8160437760" url="https://mikanani.me/Download/20261017/0123456789abcdef0123456789abcdef01234567.torrent" />
         </item>
       </channel>
     </rss>
@@ -50,10 +40,14 @@ def test_parse_mikan_search_and_rss():
     eps = mod.parse_mikan_rss(sample_rss)
     assert len(eps) == 1
     assert eps[0]["uid"] == "0123456789abcdef0123456789abcdef01234567"
-    assert eps[0]["link"].startswith("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+    assert eps[0]["size"] == "7.60 GB"
+    assert eps[0]["pub_date"] == "2026-10-17T23:42:00"
+    assert eps[0]["magnet"].startswith("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+    assert mod._matches_filters(eps[0]["title"], "喵萌 简日", "繁日")
+    assert not mod._matches_filters(eps[0]["title"], "喵萌 繁日", "")
 
 
 if __name__ == "__main__":
     test_rank_pansou_results_filters_junk_and_sorts()
-    test_parse_mikan_search_and_rss()
+    test_parse_mikan_rss_and_filters()
     print("ALL_MCP_TESTS_OK")

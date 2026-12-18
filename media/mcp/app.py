@@ -1,5 +1,5 @@
 import asyncio
-import html
+import hashlib
 import json
 import logging
 import os
@@ -36,9 +36,21 @@ MP_USERNAME = os.environ.get("MP_USERNAME", "")
 MP_PASSWORD = os.environ.get("MP_PASSWORD", "")
 
 DEFAULT_SAVE_PATH = os.environ.get("DEFAULT_SAVE_PATH", "/待整理")
-MIKAN_BASE_URL = os.environ.get("MIKAN_BASE_URL", "https://mikanani.me").rstrip("/")
+MIKAN_BASE_URLS = [
+    u.strip().rstrip("/")
+    for u in os.environ.get("MIKAN_BASE_URLS", "https://mikanani.me,https://mikanime.tv").split(",")
+    if u.strip()
+]
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
 
 JUNK_KEYWORDS = ("枪版", "抢先", "预告", "解说", "删减", "TC", "TS", "CAM", "HDCAM", "HDTS")
 HEX40_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
@@ -58,6 +70,17 @@ def _save_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit in ("GB", "TB") else f"{val:.0f} {unit}"
+        val /= 1024.0
+    return ""
 
 
 def score_pansou_item(item: Dict[str, Any]) -> Optional[int]:
@@ -86,7 +109,6 @@ def score_pansou_item(item: Dict[str, Any]) -> Optional[int]:
         score += 15
     if any(k in note for k in ("全集", "合集", "更至", "全", "年番")):
         score += 10
-    # Avoid pure Dolby Vision (Profile 5) without HDR fallback
     if re.search(r"(?<![A-Z])DV(?![A-Z])", upper) and "HDR" not in upper:
         score -= 20
 
@@ -127,73 +149,9 @@ def rank_pansou_results(items: List[Dict[str, Any]], limit: int = 8) -> List[Dic
     return out
 
 
-def parse_mikan_search_html(raw_html: str, limit: int = 10) -> List[Dict[str, str]]:
-    """Parse Mikanani search page HTML into bangumi_id + title entries."""
-    results: List[Dict[str, str]] = []
-    seen = set()
-    # Pattern matches bangumi cards: <a href="/Home/Bangumi/1234" ...>...<div class="an-text" title="Title">
-    card_pattern = re.compile(
-        r'href="/Home/Bangumi/(\d+)"[^>]*>.*?<div[^>]*class="an-text"[^>]*title="([^"]+)"',
-        re.S,
-    )
-    for m in card_pattern.finditer(raw_html):
-        bid, title = m.group(1), html.unescape(m.group(2)).strip()
-        if bid not in seen:
-            seen.add(bid)
-            results.append(
-                {
-                    "bangumi_id": bid,
-                    "title": title,
-                    "rss_url": f"{MIKAN_BASE_URL}/RSS/Bangumi?bangumiId={bid}",
-                }
-            )
-            if len(results) >= limit:
-                break
-
-    if not results:
-        fallback_re = re.compile(r'href="/Home/Bangumi/(\d+)"[^>]*>([^<]{2,120})</a>')
-        for m in fallback_re.finditer(raw_html):
-            bid, title = m.group(1), html.unescape(m.group(2)).strip()
-            if bid not in seen and title:
-                seen.add(bid)
-                results.append(
-                    {
-                        "bangumi_id": bid,
-                        "title": title,
-                        "rss_url": f"{MIKAN_BASE_URL}/RSS/Bangumi?bangumiId={bid}",
-                    }
-                )
-                if len(results) >= limit:
-                    break
-    return results
-
-
-def parse_mikan_subgroups_html(raw_html: str) -> List[Dict[str, str]]:
-    """Parse available fansub groups on a Mikanani bangumi detail page."""
-    groups: List[Dict[str, str]] = []
-    seen = set()
-    pat = re.compile(
-        r'class="subgroup-text"[^>]*id="(\d+)"[^>]*>.*?<a[^>]*>([^<]+)</a>',
-        re.S,
-    )
-    for m in pat.finditer(raw_html):
-        sid, name = m.group(1), html.unescape(m.group(2)).strip()
-        if sid not in seen and name:
-            seen.add(sid)
-            groups.append({"subgroup_id": sid, "name": name})
-    if not groups:
-        pat2 = re.compile(r'data-anchor="#(\d+)"[^>]*>([^<]+)</a>')
-        for m in pat2.finditer(raw_html):
-            sid, name = m.group(1), html.unescape(m.group(2)).strip()
-            if sid not in seen and name:
-                seen.add(sid)
-                groups.append({"subgroup_id": sid, "name": name})
-    return groups
-
-
-def parse_mikan_rss(xml_text: str) -> List[Dict[str, str]]:
-    """Parse Mikanani RSS XML and convert episode hashes into magnet links."""
-    items: List[Dict[str, str]] = []
+def parse_mikan_rss(xml_text: str) -> List[Dict[str, Any]]:
+    """Parse Mikanani RSS XML (both /RSS/Search and /RSS/Bangumi) into magnet entries."""
+    items: List[Dict[str, Any]] = []
     root = ET.fromstring(xml_text)
     for elem in root.findall("./channel/item"):
         title = (elem.findtext("title") or "").strip()
@@ -201,6 +159,18 @@ def parse_mikan_rss(xml_text: str) -> List[Dict[str, str]]:
         guid = (elem.findtext("guid") or "").strip()
         enclosure = elem.find("enclosure")
         torrent_url = enclosure.attrib.get("url", "").strip() if enclosure is not None else ""
+        size_bytes = 0
+        if enclosure is not None and str(enclosure.attrib.get("length", "")).isdigit():
+            size_bytes = int(enclosure.attrib["length"])
+
+        pub_date = ""
+        for child in elem:
+            if child.tag.endswith("torrent"):
+                for sub in child:
+                    if sub.tag.endswith("pubDate") and sub.text:
+                        pub_date = sub.text.strip()
+                    elif sub.tag.endswith("contentLength") and sub.text and sub.text.strip().isdigit():
+                        size_bytes = int(sub.text.strip())
 
         info_hash = ""
         for candidate in (link, torrent_url, guid):
@@ -222,11 +192,35 @@ def parse_mikan_rss(xml_text: str) -> List[Dict[str, str]]:
             {
                 "uid": uid,
                 "title": title,
-                "link": magnet,
+                "size": _format_size(size_bytes),
+                "pub_date": pub_date,
+                "magnet": magnet,
                 "page": link,
             }
         )
     return items
+
+
+async def fetch_mikan_rss(path_and_query: str) -> Tuple[str, str]:
+    """Fetch Mikanani RSS XML with automatic mirror fallback and strict timeout."""
+    last_err: Optional[Exception] = None
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(12.0, connect=6.0),
+        follow_redirects=True,
+        headers=BROWSER_HEADERS,
+    ) as client:
+        for base in MIKAN_BASE_URLS:
+            url = f"{base}{path_and_query}"
+            try:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                if "<rss" in resp.text[:500] or "<channel" in resp.text[:500]:
+                    return url, resp.text
+                last_err = RuntimeError(f"非 RSS 响应 ({url}): {resp.text[:120]}")
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Mikan RSS fetch failed (%s): %s", url, exc)
+    raise RuntimeError(f"蜜柑计划 RSS 请求失败：{last_err}")
 
 
 class PanSouClient:
@@ -251,7 +245,7 @@ class PanSouClient:
         return token
 
     async def search_115(self, keyword: str, limit: int = 8) -> List[Dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        async with httpx.AsyncClient(timeout=20.0) as client:
             if not self._token or (time.time() - self._token_ts) > 12 * 3600:
                 await self._login(client)
             payload = {"kw": keyword, "cloud_types": ["115"]}
@@ -298,7 +292,7 @@ class MoviePilotClient:
     async def _bearer_request(
         self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=25.0) as client:
             if not self._bearer or (time.time() - self._bearer_ts) > 6 * 3600:
                 await self._login_bearer(client)
             resp = await client.request(
@@ -320,8 +314,8 @@ class MoviePilotClient:
 
     async def transfer_115_share(self, share_url: str, pan_path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
         if not MP_API_TOKEN:
-            raise RuntimeError("未配置 MP_API_TOKEN，请填写 MoviePilot 系统设置中的 API_TOKEN")
-        async with httpx.AsyncClient(timeout=45.0) as client:
+            raise RuntimeError("未配置 MP_API_TOKEN，请填写 MoviePilot 系统设置中的 API 令牌")
+        async with httpx.AsyncClient(timeout=40.0) as client:
             params: Dict[str, str] = {"share_url": share_url, "apikey": MP_API_TOKEN}
             if pan_path:
                 params["pan_path"] = pan_path
@@ -351,7 +345,31 @@ mp_client = MoviePilotClient()
 poll_lock = asyncio.Lock()
 
 
-async def poll_mikan_once(target_bangumi_id: Optional[str] = None) -> Dict[str, Any]:
+def _sub_rss_path(sub: Dict[str, Any]) -> str:
+    bid = str(sub.get("bangumi_id") or "").strip()
+    if bid and bid.isdigit():
+        path = f"/RSS/Bangumi?bangumiId={bid}"
+        if sub.get("subgroup_id"):
+            path += f"&subgroupid={sub['subgroup_id']}"
+        return path
+    kw = str(sub.get("keyword") or sub.get("title") or "").strip()
+    return f"/RSS/Search?searchstr={quote(kw)}"
+
+
+def _matches_filters(title: str, include_filter: str, exclude_filter: str) -> bool:
+    low = title.lower()
+    if include_filter:
+        for token in re.split(r"[,，\s]+", include_filter.strip()):
+            if token and token.lower() not in low:
+                return False
+    if exclude_filter:
+        for token in re.split(r"[,，\s]+", exclude_filter.strip()):
+            if token and token.lower() in low:
+                return False
+    return True
+
+
+async def poll_mikan_once(target_sub_id: Optional[str] = None) -> Dict[str, Any]:
     async with poll_lock:
         subs: Dict[str, Dict[str, Any]] = _load_json(SUBS_FILE, {})
         seen: Dict[str, str] = _load_json(SEEN_FILE, {})
@@ -361,62 +379,59 @@ async def poll_mikan_once(target_bangumi_id: Optional[str] = None) -> Dict[str, 
             return {"checked": 0, "submitted": 0, "details": []}
 
         total_submitted = 0
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
-            for bid, sub in list(subs.items()):
-                if target_bangumi_id and bid != target_bangumi_id:
-                    continue
-                rss_url = f"{MIKAN_BASE_URL}/RSS/Bangumi?bangumiId={bid}"
-                if sub.get("subgroup_id"):
-                    rss_url += f"&subgroupid={sub['subgroup_id']}"
-                kw_filter = str(sub.get("keyword_filter") or "").strip().lower()
-                save_path = str(sub.get("save_path") or DEFAULT_SAVE_PATH)
+        for sid, sub in list(subs.items()):
+            if target_sub_id and sid != target_sub_id:
+                continue
+            rss_path = _sub_rss_path(sub)
+            include_filter = str(sub.get("keyword_filter") or "")
+            exclude_filter = str(sub.get("exclude_filter") or "")
+            save_path = str(sub.get("save_path") or DEFAULT_SAVE_PATH)
 
+            try:
+                _, xml_text = await fetch_mikan_rss(rss_path)
+                episodes = parse_mikan_rss(xml_text)
+            except Exception as exc:
+                logger.warning("Mikan RSS poll failed for %s: %s", sid, exc)
+                summary.append({"sub_id": sid, "title": sub.get("title", ""), "error": str(exc)})
+                continue
+
+            new_links: List[str] = []
+            new_items: List[Dict[str, Any]] = []
+            for ep in episodes:
+                if ep["uid"] in seen:
+                    continue
+                if not _matches_filters(ep["title"], include_filter, exclude_filter):
+                    continue
+                new_links.append(ep["magnet"])
+                new_items.append(ep)
+
+            submitted = 0
+            err_msg = ""
+            if new_links:
                 try:
-                    resp = await client.get(rss_url)
-                    resp.raise_for_status()
-                    episodes = parse_mikan_rss(resp.text)
+                    res = await mp_client.add_offline_tasks(new_links, save_path=save_path)
+                    if res.get("code", 0) == 0:
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        for ep in new_items:
+                            seen[ep["uid"]] = now_iso
+                        submitted = len(new_links)
+                        total_submitted += submitted
+                    else:
+                        err_msg = str(res.get("msg") or res)
                 except Exception as exc:
-                    logger.warning("Mikan RSS poll failed for %s: %s", bid, exc)
-                    summary.append({"bangumi_id": bid, "title": sub.get("title", ""), "error": str(exc)})
-                    continue
+                    err_msg = str(exc)
 
-                new_links: List[str] = []
-                new_items: List[Dict[str, str]] = []
-                for ep in episodes:
-                    if ep["uid"] in seen:
-                        continue
-                    if kw_filter and kw_filter not in ep["title"].lower():
-                        continue
-                    new_links.append(ep["link"])
-                    new_items.append(ep)
-
-                submitted = 0
-                err_msg = ""
-                if new_links:
-                    try:
-                        res = await mp_client.add_offline_tasks(new_links, save_path=save_path)
-                        if res.get("code", 0) == 0:
-                            now_iso = datetime.now(timezone.utc).isoformat()
-                            for ep in new_items:
-                                seen[ep["uid"]] = now_iso
-                            submitted = len(new_links)
-                            total_submitted += submitted
-                        else:
-                            err_msg = str(res.get("msg") or res)
-                    except Exception as exc:
-                        err_msg = str(exc)
-
-                sub["last_checked"] = datetime.now(timezone.utc).isoformat()
-                summary.append(
-                    {
-                        "bangumi_id": bid,
-                        "title": sub.get("title", ""),
-                        "rss_items": len(episodes),
-                        "submitted": submitted,
-                        "new_titles": [ep["title"] for ep in new_items[:10]],
-                        "error": err_msg,
-                    }
-                )
+            sub["last_checked"] = datetime.now(timezone.utc).isoformat()
+            summary.append(
+                {
+                    "sub_id": sid,
+                    "title": sub.get("title", ""),
+                    "rss_items": len(episodes),
+                    "submitted": submitted,
+                    "new_titles": [ep["title"] for ep in new_items[:10]],
+                    "error": err_msg,
+                }
+            )
 
         _save_json(SUBS_FILE, subs)
         _save_json(SEEN_FILE, seen)
@@ -504,29 +519,31 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_mikan_anime",
-        "description": "在蜜柑计划（mikanani.me）搜索当季新番或动漫，返回 bangumi_id、标题以及可选字幕组列表，方便订阅每周自动追更。",
+        "description": "通过蜜柑计划（Mikanani）官方 RSS 接口搜索动漫最新剧集/合集磁力链接（含大小与字幕组标题），可直接选磁力推给 submit_115_offline，或用 subscribe_mikan_anime 开启自动追更。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "动漫名称关键词"},
-                "with_subgroups": {"type": "boolean", "description": "是否同时查询首个匹配番剧的字幕组列表，默认 true", "default": True},
+                "keyword": {"type": "string", "description": "动漫名称关键词，例如：葬送的芙莉莲"},
+                "filter": {"type": "string", "description": "可选：标题筛选词（空格分隔多个词），例如：简日 1080p"},
+                "limit": {"type": "integer", "description": "返回条数（1-20，默认 10）", "default": 10},
             },
             "required": ["keyword"],
         },
     },
     {
         "name": "subscribe_mikan_anime",
-        "description": "订阅蜜柑计划番剧 RSS 自动追更：后台每 30 分钟自动巡检新集磁力并推送到 115 离线下载（/待整理），自动去重、自动整理入库 Emby。",
+        "description": "订阅蜜柑计划番剧 RSS 自动追更（支持按关键词搜索 RSS 或指定 bangumi_id）：后台每 30 分钟自动巡检新集磁力并推送到 115 离线下载（/待整理），自动去重、自动整理入库 Emby。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "bangumi_id": {"type": "string", "description": "蜜柑计划的 bangumi_id（从 search_mikan_anime 获取）"},
-                "title": {"type": "string", "description": "番剧名称"},
-                "subgroup_id": {"type": "string", "description": "可选：指定字幕组 subgroup_id，避免重复抓取多个字幕组"},
-                "keyword_filter": {"type": "string", "description": "可选：标题关键词过滤，如 简日、CHS、1080P"},
-                "fetch_now": {"type": "boolean", "description": "订阅后是否立即抓取当前 RSS 里的集数推送离线，默认 true", "default": True},
+                "keyword": {"type": "string", "description": "追更关键词（用于 /RSS/Search，例如：葬送的芙莉莲）"},
+                "bangumi_id": {"type": "string", "description": "可选：蜜柑计划数字 bangumi_id（填了则改用 /RSS/Bangumi）"},
+                "subgroup_id": {"type": "string", "description": "可选：配合 bangumi_id 使用的字幕组 ID"},
+                "keyword_filter": {"type": "string", "description": "可选：必须包含的字幕组/画质关键词，如 喵萌 简日 1080p"},
+                "exclude_filter": {"type": "string", "description": "可选：排除关键词，如 繁日 BIG5"},
+                "fetch_now": {"type": "boolean", "description": "订阅后是否立即抓取当前匹配集数推送 115 离线，默认 true", "default": True},
             },
-            "required": ["bangumi_id"],
+            "required": ["keyword"],
         },
     },
     {
@@ -538,9 +555,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "enum": ["list", "remove", "check_now"],
-                    "description": "list=查看订阅列表，remove=取消指定 bangumi_id 订阅，check_now=立即巡检推送新集",
+                    "description": "list=查看订阅列表，remove=取消指定 sub_id 订阅，check_now=立即巡检推送新集",
                 },
-                "bangumi_id": {"type": "string", "description": "action=remove 时必填，action=check_now 时可选"},
+                "sub_id": {"type": "string", "description": "action=remove 时必填，action=check_now 时可选"},
             },
             "required": ["action"],
         },
@@ -579,54 +596,59 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         keyword = str(args.get("keyword") or "").strip()
         if not keyword:
             raise ValueError("keyword 不能为空")
-        with_subgroups = bool(args.get("with_subgroups", True))
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            resp = await client.get(f"{MIKAN_BASE_URL}/Home/Search", params={"searchstr": keyword})
-            resp.raise_for_status()
-            bangumis = parse_mikan_search_html(resp.text, limit=10)
-            if with_subgroups and bangumis:
-                top_id = bangumis[0]["bangumi_id"]
-                try:
-                    detail = await client.get(f"{MIKAN_BASE_URL}/Home/Bangumi/{top_id}")
-                    detail.raise_for_status()
-                    bangumis[0]["subgroups"] = parse_mikan_subgroups_html(detail.text)[:15]
-                except Exception as exc:
-                    bangumis[0]["subgroups_error"] = str(exc)
-        return {"keyword": keyword, "count": len(bangumis), "results": bangumis}
+        flt = str(args.get("filter") or "").strip()
+        limit = max(1, min(int(args.get("limit") or 10), 20))
+        rss_url, xml_text = await fetch_mikan_rss(f"/RSS/Search?searchstr={quote(keyword)}")
+        items = parse_mikan_rss(xml_text)
+        if flt:
+            items = [it for it in items if _matches_filters(it["title"], flt, "")]
+        return {
+            "keyword": keyword,
+            "rss_url": rss_url,
+            "total_matched": len(items),
+            "results": items[:limit],
+        }
 
     if name == "subscribe_mikan_anime":
+        keyword = str(args.get("keyword") or "").strip()
         bid = str(args.get("bangumi_id") or "").strip()
-        if not bid.isdigit():
+        if not keyword and not bid:
+            raise ValueError("keyword 或 bangumi_id 至少填一个")
+        if bid and not bid.isdigit():
             raise ValueError("bangumi_id 必须是数字")
+        sub_id = bid if bid else f"kw-{hashlib.sha1(keyword.encode('utf-8')).hexdigest()[:8]}"
         subs: Dict[str, Dict[str, Any]] = _load_json(SUBS_FILE, {})
-        subs[bid] = {
+        subs[sub_id] = {
+            "sub_id": sub_id,
+            "title": keyword or f"Bangumi-{bid}",
+            "keyword": keyword,
             "bangumi_id": bid,
-            "title": str(args.get("title") or f"Bangumi-{bid}").strip(),
             "subgroup_id": str(args.get("subgroup_id") or "").strip(),
             "keyword_filter": str(args.get("keyword_filter") or "").strip(),
+            "exclude_filter": str(args.get("exclude_filter") or "").strip(),
             "save_path": DEFAULT_SAVE_PATH,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         _save_json(SUBS_FILE, subs)
         poll_res = None
         if bool(args.get("fetch_now", True)):
-            poll_res = await poll_mikan_once(target_bangumi_id=bid)
-        return {"subscribed": subs[bid], "poll_result": poll_res}
+            poll_res = await poll_mikan_once(target_sub_id=sub_id)
+        return {"subscribed": subs[sub_id], "poll_result": poll_res}
 
     if name == "manage_mikan_subscriptions":
         action = str(args.get("action") or "list").strip()
-        bid = str(args.get("bangumi_id") or "").strip()
+        sid = str(args.get("sub_id") or args.get("bangumi_id") or "").strip()
         subs: Dict[str, Dict[str, Any]] = _load_json(SUBS_FILE, {})
         if action == "list":
             return {"count": len(subs), "subscriptions": list(subs.values())}
         if action == "remove":
-            if not bid or bid not in subs:
-                return {"removed": False, "msg": f"未找到订阅 {bid}"}
-            removed = subs.pop(bid)
+            if not sid or sid not in subs:
+                return {"removed": False, "msg": f"未找到订阅 {sid}"}
+            removed = subs.pop(sid)
             _save_json(SUBS_FILE, subs)
             return {"removed": True, "subscription": removed}
         if action == "check_now":
-            return await poll_mikan_once(target_bangumi_id=bid or None)
+            return await poll_mikan_once(target_sub_id=sid or None)
         raise ValueError(f"不支持的 action: {action}")
 
     raise ValueError(f"未知工具: {name}")
@@ -675,7 +697,6 @@ async def mcp_endpoint(
     method = body.get("method", "")
     params = body.get("params") or {}
 
-    # JSON-RPC notifications have no id and expect HTTP 202 Accepted
     if method.startswith("notifications/"):
         return JSONResponse(status_code=202, content={"status": "accepted"})
 
@@ -687,7 +708,7 @@ async def mcp_endpoint(
             "result": {
                 "protocolVersion": client_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "media-mcp", "version": "1.0.0"},
+                "serverInfo": {"name": "media-mcp", "version": "1.1.0"},
             },
         }
 
