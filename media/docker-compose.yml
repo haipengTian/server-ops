@@ -1,0 +1,60 @@
+services:
+  moviepilot:
+    image: ${MP_IMAGE:?先运行 init.sh}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${MP_HOST_PORT:-3020}:3000"
+    volumes:
+      - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/config:/config:Z
+      - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/core:/moviepilot/.cloakbrowser:Z
+      # 共享 STRM 目录必须使用小写 :z，确保 MoviePilot 与 Emby 在 SELinux 下可共同访问
+      - ${MEDIA_DATA_DIR:-/opt/media}/strm:/media:z
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      NGINX_PORT: "3000"
+      PORT: "3001"
+      PUID: "0"
+      PGID: "0"
+      UMASK: "022"
+      SUPERUSER: ${MP_SUPERUSER:-admin}
+      SUPERUSER_PASSWORD: ${MP_SUPERUSER_PASSWORD:?先运行 init.sh 生成管理员密码}
+      API_TOKEN: ${MP_API_TOKEN:?先运行 init.sh 生成 API 令牌}
+    mem_limit: ${MP_MEM_LIMIT:-1536m}
+    cpus: ${MP_CPUS:-2}
+    pids_limit: 512
+    stop_grace_period: 120s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
+  emby:
+    image: ${EMBY_IMAGE:?先运行 init.sh}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${EMBY_HOST_PORT:-8098}:8096"
+    volumes:
+      - ${MEDIA_DATA_DIR:-/opt/media}/emby/config:/config:Z
+      # 必须与 MoviePilot 使用相同的容器路径 /media，并保持小写 :z 共享标签
+      - ${MEDIA_DATA_DIR:-/opt/media}/strm:/media:z
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      UID: "0"
+      GID: "0"
+      GIDLIST: "0"
+    mem_limit: ${EMBY_MEM_LIMIT:-1536m}
+    cpus: ${EMBY_CPUS:-2}
+    pids_limit: 512
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
+networks:
+  media-net:
+    driver: bridge

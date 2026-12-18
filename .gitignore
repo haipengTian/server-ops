@@ -40,3 +40,7 @@ toonflow/.operation.lock
 cloudreve/.env.*
 !cloudreve/.env.example
 cloudreve/.operation.lock
+
+media/.env.*
+!media/.env.example
+media/.operation.lock
