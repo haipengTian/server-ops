@@ -126,7 +126,7 @@ check_docker() {
 
 ensure_data_dirs() {
   local sub
-  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config mcp strm strm/movies strm/tv strm/anime backups; do
+  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config mcp strm strm/movies strm/tv strm/anime strm/study backups; do
     local target="$MEDIA_DATA_DIR${sub:+/$sub}"
     [[ ! -L $target ]] || die "数据目录不能是符号链接：$target"
   done
@@ -134,7 +134,7 @@ ensure_data_dirs() {
     "$MEDIA_DATA_DIR/moviepilot" "$MEDIA_DATA_DIR/moviepilot/config" "$MEDIA_DATA_DIR/moviepilot/core" \
     "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/mcp"
   install -d -m 755 "$MEDIA_DATA_DIR/strm" \
-    "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/tv" "$MEDIA_DATA_DIR/strm/anime"
+    "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/tv" "$MEDIA_DATA_DIR/strm/anime" "$MEDIA_DATA_DIR/strm/study"
 }
 
 check_mp_http() {
