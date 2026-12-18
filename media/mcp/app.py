@@ -25,6 +25,7 @@ logger = logging.getLogger("media-mcp")
 DATA_DIR = Path(os.environ.get("MCP_DATA_DIR", "/data"))
 SUBS_FILE = DATA_DIR / "mikan_subs.json"
 SEEN_FILE = DATA_DIR / "mikan_seen.json"
+MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -42,6 +43,8 @@ MIKAN_BASE_URLS = [
     if u.strip()
 ]
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
+MP_SUB_POLL_MINUTES = max(10, int(os.environ.get("MP_SUB_POLL_MINUTES", "60")))
+MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "5")))
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
 
 BROWSER_HEADERS = {
@@ -52,8 +55,43 @@ BROWSER_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
-JUNK_KEYWORDS = ("枪版", "抢先", "预告", "解说", "删减", "TC", "TS", "CAM", "HDCAM", "HDTS")
+ALL_CLOUD_TYPES = [
+    "115",
+    "magnet",
+    "ed2k",
+    "quark",
+    "baidu",
+    "aliyun",
+    "123",
+    "tianyi",
+    "uc",
+    "mobile",
+    "xunlei",
+    "pikpak",
+]
+DEFAULT_MULTI_TYPES = ["115", "magnet", "ed2k", "quark"]
+AUTO_IMPORT_TYPES = {"115", "magnet", "ed2k"}
+
+JUNK_KEYWORDS = (
+    "枪版",
+    "抢先",
+    "预告",
+    "解说",
+    "删减",
+    "花絮",
+    "片段",
+    "试看",
+    "TC",
+    "TS",
+    "CAM",
+    "HDCAM",
+    "HDTS",
+    "HC",
+)
+HD_MARKERS = ("4K", "2160P", "1080P", "WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX", "HDR", "高码", "蓝光")
 HEX40_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
+YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+NORM_RE = re.compile(r"[\s\-_.:：·,，。!！?？()（）\[\]【】《》'\"/\\]+")
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -83,11 +121,29 @@ def _format_size(num_bytes: int) -> str:
     return ""
 
 
-def score_pansou_item(item: Dict[str, Any]) -> Optional[int]:
-    """Filter obvious junk and rank 115 PanSou search items."""
+def _norm_text(text: str) -> str:
+    return NORM_RE.sub("", text or "").lower()
+
+
+def _item_key(cloud_type: str, url: str) -> str:
+    if cloud_type == "magnet":
+        m = HEX40_RE.search(url)
+        if m:
+            return f"magnet:{m.group(1).lower()}"
+    return f"{cloud_type}:{url.strip()}"
+
+
+def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional[int]:
+    """Filter obvious junk and rank PanSou items of any cloud/protocol type."""
     note = str(item.get("note") or "")
-    url = str(item.get("url") or "")
-    if not url or ("115.com" not in url and "115cdn.com" not in url):
+    url = str(item.get("url") or "").strip()
+    if not url:
+        return None
+    if cloud_type == "115" and ("115.com" not in url and "115cdn.com" not in url):
+        return None
+    if cloud_type == "magnet" and not url.lower().startswith("magnet:"):
+        return None
+    if cloud_type == "ed2k" and not url.lower().startswith("ed2k://"):
         return None
 
     upper = note.upper()
@@ -103,7 +159,7 @@ def score_pansou_item(item: Dict[str, Any]) -> Optional[int]:
         score += 40
     elif "1080P" in upper:
         score += 22
-    if any(k in upper for k in ("WEB-DL", "WEBDL", "BLURAY", "REMUX", "高码")):
+    if any(k in upper for k in ("WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX", "高码")):
         score += 15
     if any(k in note for k in ("内封", "简繁", "中字", "双语", "特效", "官中", "国语")):
         score += 15
@@ -119,25 +175,40 @@ def score_pansou_item(item: Dict[str, Any]) -> Optional[int]:
     return score
 
 
-def rank_pansou_results(items: List[Dict[str, Any]], limit: int = 8) -> List[Dict[str, Any]]:
+def rank_pansou_results(
+    items: List[Dict[str, Any]],
+    limit: int = 8,
+    cloud_type: str = "115",
+) -> List[Dict[str, Any]]:
     scored: List[Tuple[int, str, Dict[str, Any]]] = []
-    seen_urls = set()
+    seen_keys = set()
     for item in items:
         url = str(item.get("url") or "").strip()
-        if not url or url in seen_urls:
+        if not url:
             continue
-        score = score_pansou_item(item)
+        k = _item_key(cloud_type, url)
+        if k in seen_keys:
+            continue
+        score = score_pansou_item(item, cloud_type=cloud_type)
         if score is None:
             continue
-        seen_urls.add(url)
+        seen_keys.add(k)
         scored.append((score, str(item.get("datetime") or ""), item))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    action_hint = (
+        "transfer_115_share（秒存115，0离线配额）"
+        if cloud_type == "115"
+        else ("submit_115_offline（115离线下载入库Emby）" if cloud_type in ("magnet", "ed2k") else "需用户自行打开转存")
+    )
     out = []
     for idx, (score, dt, item) in enumerate(scored[: max(1, min(limit, 20))], start=1):
         out.append(
             {
                 "rank": idx,
+                "cloud_type": cloud_type,
+                "auto_import": cloud_type in AUTO_IMPORT_TYPES,
+                "action_hint": action_hint,
                 "score": score,
                 "title": str(item.get("note") or "").strip(),
                 "url": str(item.get("url") or "").strip(),
@@ -147,6 +218,43 @@ def rank_pansou_results(items: List[Dict[str, Any]], limit: int = 8) -> List[Dic
             }
         )
     return out
+
+
+def matches_subscription_candidate(
+    candidate: Dict[str, Any],
+    sub_name: str,
+    sub_year: str = "",
+    media_type: str = "电影",
+    season: Optional[int] = None,
+    require_hd: bool = True,
+) -> bool:
+    """Strict title, year, and quality check for automatic subscription fulfillment."""
+    title = str(candidate.get("title") or "")
+    norm_title = _norm_text(title)
+    norm_name = _norm_text(sub_name)
+    if not norm_name or norm_name not in norm_title:
+        return False
+
+    upper = title.upper()
+    if require_hd and not any(m in upper or m in title for m in HD_MARKERS):
+        return False
+
+    if sub_year and str(sub_year).isdigit():
+        target_y = int(sub_year)
+        found_years = [int(y) for y in YEAR_RE.findall(title)]
+        if found_years and not any(abs(y - target_y) <= 1 for y in found_years):
+            return False
+
+    # Avoid grabbing a single unrelated season when a specific season > 1 is subscribed
+    if media_type == "电视剧" and season and int(season) > 1:
+        s_num = int(season)
+        season_markers = (f"S0{s_num}", f"S{s_num}", f"第{s_num}季", f"第0{s_num}季")
+        has_any_season = bool(re.search(r"S0?\d|第[一二三四五六七八九十0-9]+季", upper))
+        has_pack = any(k in title for k in ("全季", "合集", "S01-", "1-", "全集"))
+        if has_any_season and not has_pack and not any(m in upper or m in title for m in season_markers):
+            return False
+
+    return True
 
 
 def parse_mikan_rss(xml_text: str) -> List[Dict[str, Any]]:
@@ -244,11 +352,19 @@ class PanSouClient:
         self._token_ts = time.time()
         return token
 
-    async def search_115(self, keyword: str, limit: int = 8) -> List[Dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+    async def search_types(
+        self,
+        keyword: str,
+        cloud_types: Optional[List[str]] = None,
+        limit_per_type: int = 6,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        types = [t.strip().lower() for t in (cloud_types or DEFAULT_MULTI_TYPES) if t.strip()]
+        if not types:
+            types = list(DEFAULT_MULTI_TYPES)
+        async with httpx.AsyncClient(timeout=22.0) as client:
             if not self._token or (time.time() - self._token_ts) > 12 * 3600:
                 await self._login(client)
-            payload = {"kw": keyword, "cloud_types": ["115"]}
+            payload = {"kw": keyword, "cloud_types": types}
             resp = await client.post(
                 f"{PANSOU_URL}/api/search",
                 headers={"Authorization": f"Bearer {self._token}"},
@@ -264,8 +380,15 @@ class PanSouClient:
             resp.raise_for_status()
             body = resp.json()
             merged = (body.get("data") or {}).get("merged_by_type") or {}
-            raw_items = merged.get("115") or []
-            return rank_pansou_results(raw_items, limit=limit)
+            out: Dict[str, List[Dict[str, Any]]] = {}
+            for t in types:
+                raw_items = merged.get(t) or []
+                out[t] = rank_pansou_results(raw_items, limit=limit_per_type, cloud_type=t)
+            return out
+
+    async def search_115(self, keyword: str, limit: int = 8) -> List[Dict[str, Any]]:
+        res = await self.search_types(keyword, cloud_types=["115"], limit_per_type=limit)
+        return res.get("115") or []
 
 
 class MoviePilotClient:
@@ -275,7 +398,7 @@ class MoviePilotClient:
 
     async def _login_bearer(self, client: httpx.AsyncClient) -> str:
         if not MP_USERNAME or not MP_PASSWORD:
-            raise RuntimeError("未配置 MP_USERNAME / MP_PASSWORD，无法调用需要登录态的离线接口")
+            raise RuntimeError("未配置 MP_USERNAME / MP_PASSWORD，无法调用需要登录态的接口")
         resp = await client.post(
             f"{MP_URL}/api/v1/login/access-token",
             data={"username": MP_USERNAME, "password": MP_PASSWORD},
@@ -312,6 +435,21 @@ class MoviePilotClient:
             resp.raise_for_status()
             return resp.json()
 
+    async def list_subscribes(self) -> List[Dict[str, Any]]:
+        if not MP_API_TOKEN:
+            raise RuntimeError("未配置 MP_API_TOKEN，无法读取 MoviePilot 订阅列表")
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{MP_URL}/api/v1/subscribe/",
+                headers={"X-API-KEY": MP_API_TOKEN},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if isinstance(body, list):
+                return body
+            data = body.get("data")
+            return data if isinstance(data, list) else []
+
     async def transfer_115_share(self, share_url: str, pan_path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
         if not MP_API_TOKEN:
             raise RuntimeError("未配置 MP_API_TOKEN，请填写 MoviePilot 系统设置中的 API 令牌")
@@ -342,7 +480,8 @@ class MoviePilotClient:
 
 pansou_client = PanSouClient()
 mp_client = MoviePilotClient()
-poll_lock = asyncio.Lock()
+mikan_poll_lock = asyncio.Lock()
+mp_sub_poll_lock = asyncio.Lock()
 
 
 def _sub_rss_path(sub: Dict[str, Any]) -> str:
@@ -370,7 +509,7 @@ def _matches_filters(title: str, include_filter: str, exclude_filter: str) -> bo
 
 
 async def poll_mikan_once(target_sub_id: Optional[str] = None) -> Dict[str, Any]:
-    async with poll_lock:
+    async with mikan_poll_lock:
         subs: Dict[str, Dict[str, Any]] = _load_json(SUBS_FILE, {})
         seen: Dict[str, str] = _load_json(SEEN_FILE, {})
         summary: List[Dict[str, Any]] = []
@@ -438,6 +577,164 @@ async def poll_mikan_once(target_sub_id: Optional[str] = None) -> Dict[str, Any]
         return {"checked": len(summary), "submitted": total_submitted, "details": summary}
 
 
+async def poll_mp_subscriptions_once(
+    target_sub_id: Optional[int] = None,
+    dry_run: bool = False,
+    max_actions: int = MP_SUB_MAX_PER_CYCLE,
+) -> Dict[str, Any]:
+    """Poll MoviePilot's native subscriptions and fulfill them via PanSou (115 share -> magnet/ed2k offline)."""
+    async with mp_sub_poll_lock:
+        if not (PANSOU_USERNAME and PANSOU_PASSWORD and MP_API_TOKEN):
+            return {"checked": 0, "fulfilled": 0, "skipped": "缺少 PanSou 或 MoviePilot 凭据", "details": []}
+
+        state: Dict[str, Any] = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
+        sub_records: Dict[str, Any] = state.setdefault("subs", {})
+
+        mp_subs = await mp_client.list_subscribes()
+        details: List[Dict[str, Any]] = []
+        fulfilled_count = 0
+        now_ts = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for sub in mp_subs:
+            sub_id = sub.get("id")
+            if sub_id is None:
+                continue
+            if target_sub_id is not None and int(sub_id) != int(target_sub_id):
+                continue
+
+            sub_key = str(sub_id)
+            name = str(sub.get("name") or "").strip()
+            year = str(sub.get("year") or "").strip()
+            mtype = str(sub.get("type") or "电影").strip()
+            season = sub.get("season")
+            mp_state = str(sub.get("state") or "")
+            total_ep = int(sub.get("total_episode") or 0)
+            lack_ep = sub.get("lack_episode")
+
+            if not name or mtype == "音乐" or mp_state.upper() == "S":
+                continue
+            if mtype == "电视剧" and total_ep > 0 and lack_ep is not None and int(lack_ep) <= 0:
+                details.append({"id": sub_id, "name": name, "status": "already_complete"})
+                continue
+
+            rec = sub_records.setdefault(sub_key, {"name": name, "tried_keys": [], "fulfilled_at": 0})
+            rec["name"] = name
+            tried_set = set(rec.get("tried_keys") or [])
+
+            # Avoid repeatedly transferring the same movie within 7 days once already submitted
+            if mtype == "电影" and rec.get("fulfilled_at", 0) and (now_ts - float(rec["fulfilled_at"])) < 7 * 86400:
+                details.append({"id": sub_id, "name": name, "status": "movie_already_submitted"})
+                continue
+
+            if fulfilled_count >= max_actions:
+                details.append({"id": sub_id, "name": name, "status": "deferred_rate_limit"})
+                continue
+
+            query = f"{name} {year}".strip() if (mtype == "电影" and year) else name
+            try:
+                grouped = await pansou_client.search_types(
+                    query, cloud_types=["115", "magnet", "ed2k"], limit_per_type=8
+                )
+            except Exception as exc:
+                details.append({"id": sub_id, "name": name, "status": "search_error", "error": str(exc)})
+                continue
+
+            # Tier 1: 115 share links (0 offline quota); Tier 2: magnet/ed2k (115 offline)
+            candidates: List[Dict[str, Any]] = []
+            for ctype in ("115", "magnet", "ed2k"):
+                for cand in grouped.get(ctype) or []:
+                    key = _item_key(ctype, cand["url"])
+                    if key in tried_set:
+                        continue
+                    if matches_subscription_candidate(
+                        cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
+                    ):
+                        candidates.append(cand)
+
+            if not candidates:
+                details.append({"id": sub_id, "name": name, "status": "no_hd_match_yet"})
+                continue
+
+            if dry_run:
+                top = candidates[0]
+                details.append(
+                    {
+                        "id": sub_id,
+                        "name": name,
+                        "status": "dry_run_match",
+                        "candidate_type": top["cloud_type"],
+                        "candidate_title": top["title"],
+                        "candidate_url": top["url"],
+                    }
+                )
+                continue
+
+            action_done = False
+            last_err = ""
+            # Try up to 3 top candidates (in case the first 115 share link was cancelled)
+            for cand in candidates[:3]:
+                ctype = cand["cloud_type"]
+                key = _item_key(ctype, cand["url"])
+                tried_set.add(key)
+                try:
+                    if ctype == "115":
+                        res = await mp_client.transfer_115_share(cand["url"], pan_path=DEFAULT_SAVE_PATH)
+                        if res.get("code", -1) == 0:
+                            rec["fulfilled_at"] = now_ts
+                            rec["last_title"] = cand["title"]
+                            rec["last_type"] = "115"
+                            fulfilled_count += 1
+                            action_done = True
+                            details.append(
+                                {
+                                    "id": sub_id,
+                                    "name": name,
+                                    "status": "transferred_115",
+                                    "title": cand["title"],
+                                    "url": cand["url"],
+                                }
+                            )
+                            break
+                        last_err = str(res.get("msg") or res)
+                    else:
+                        if not (MP_USERNAME and MP_PASSWORD):
+                            last_err = "未配置 MP_USERNAME/MP_PASSWORD，跳过离线"
+                            continue
+                        res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
+                        if res.get("code", -1) == 0:
+                            rec["fulfilled_at"] = now_ts
+                            rec["last_title"] = cand["title"]
+                            rec["last_type"] = ctype
+                            fulfilled_count += 1
+                            action_done = True
+                            details.append(
+                                {
+                                    "id": sub_id,
+                                    "name": name,
+                                    "status": f"offline_{ctype}",
+                                    "title": cand["title"],
+                                }
+                            )
+                            break
+                        last_err = str(res.get("msg") or res)
+                except Exception as exc:
+                    last_err = str(exc)
+
+            rec["tried_keys"] = list(tried_set)[-40:]
+            rec["last_checked"] = now_iso
+            if not action_done:
+                details.append({"id": sub_id, "name": name, "status": "all_candidates_failed", "error": last_err})
+
+            # Gentle pacing between subscriptions to protect 115 from risk control
+            await asyncio.sleep(2)
+
+        state["last_run"] = now_iso
+        state["last_summary"] = details[:30]
+        _save_json(MP_SUB_STATE_FILE, state)
+        return {"checked": len(details), "fulfilled": fulfilled_count, "details": details}
+
+
 async def _mikan_poller_loop() -> None:
     await asyncio.sleep(20)
     while True:
@@ -450,31 +747,67 @@ async def _mikan_poller_loop() -> None:
         await asyncio.sleep(MIKAN_POLL_MINUTES * 60)
 
 
+async def _mp_sub_poller_loop() -> None:
+    await asyncio.sleep(45)
+    while True:
+        try:
+            result = await poll_mp_subscriptions_once()
+            if result.get("checked", 0) > 0:
+                logger.info(
+                    "MP subscribe poll complete: checked=%s fulfilled=%s",
+                    result["checked"],
+                    result["fulfilled"],
+                )
+        except Exception as exc:
+            logger.exception("MP subscribe poller error: %s", exc)
+        await asyncio.sleep(MP_SUB_POLL_MINUTES * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    task = asyncio.create_task(_mikan_poller_loop())
+    t_mikan = asyncio.create_task(_mikan_poller_loop())
+    t_mpsub = asyncio.create_task(_mp_sub_poller_loop())
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for t in (t_mikan, t_mpsub):
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="media-mcp", lifespan=lifespan)
 
 TOOLS: List[Dict[str, Any]] = [
     {
+        "name": "search_pansou_all",
+        "description": "在自建 PanSou (sou.thpvip.com) 进行全源分层搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动过滤枪版预告并按 4K/中字/全集排序。其中 115 可直接 transfer_115_share 秒存入 Emby，magnet/ed2k 可直接 submit_115_offline 离线入 Emby，quark 等其他网盘作为兜底链接供用户自行打开。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "片名或关键词"},
+                "cloud_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：指定搜索类型，默认 ['115','magnet','ed2k','quark']，也支持 baidu/aliyun/123/tianyi/uc/xunlei",
+                },
+                "limit_per_type": {"type": "integer", "description": "每种类型最多返回条数（1-10，默认 5）", "default": 5},
+            },
+            "required": ["keyword"],
+        },
+    },
+    {
         "name": "search_pansou_115",
-        "description": "在自建 PanSou (sou.thpvip.com) 搜索影视/剧集/动漫的 115 网盘分享链接，自动过滤枪版预告并按 4K/中字/全集和发布时间排序。",
+        "description": "在自建 PanSou 优先搜索 115 网盘分享链接；若 115 无结果且 include_magnet=true，会自动补充 magnet/ed2k 磁力（可直接推 115 离线入库 Emby）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "keyword": {"type": "string", "description": "片名或关键词，例如：凡人修仙传、庆余年、星际穿越"},
                 "limit": {"type": "integer", "description": "返回条数（1-20，默认 8）", "default": 8},
+                "include_magnet": {"type": "boolean", "description": "115 结果不足时是否同时返回 magnet/ed2k，默认 true", "default": True},
             },
             "required": ["keyword"],
         },
@@ -562,17 +895,59 @@ TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "manage_mp_subscriptions",
+        "description": "接管 MoviePilot 原生订阅列表（包括用户点爱心订阅和「热门媒体订阅」插件自动加入的订阅）：后台每小时自动去 PanSou 查高清 115 分享（优先）或磁力/电驴离线，自动入库 Emby。可通过此工具查看状态、演练匹配或立即执行一次巡检。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "run_now", "dry_run", "reset_sub"],
+                    "description": "status=查看最近巡检状态，run_now=立即执行一次订阅自动拉片，dry_run=仅试匹配不转存，reset_sub=清除某条订阅的已尝试记录",
+                },
+                "sub_id": {"type": "integer", "description": "可选：指定 MoviePilot 订阅 ID"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
 async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
+    if name == "search_pansou_all":
+        keyword = str(args.get("keyword") or "").strip()
+        if not keyword:
+            raise ValueError("keyword 不能为空")
+        req_types = args.get("cloud_types") or DEFAULT_MULTI_TYPES
+        valid_types = [t.strip().lower() for t in req_types if t.strip().lower() in ALL_CLOUD_TYPES]
+        if not valid_types:
+            valid_types = list(DEFAULT_MULTI_TYPES)
+        limit_per = max(1, min(int(args.get("limit_per_type") or 5), 10))
+        grouped = await pansou_client.search_types(keyword, cloud_types=valid_types, limit_per_type=limit_per)
+        auto_importable = {t: grouped.get(t, []) for t in valid_types if t in AUTO_IMPORT_TYPES}
+        other_clouds = {t: grouped.get(t, []) for t in valid_types if t not in AUTO_IMPORT_TYPES}
+        return {
+            "keyword": keyword,
+            "summary": {t: len(grouped.get(t, [])) for t in valid_types},
+            "auto_importable_to_115_emby": auto_importable,
+            "other_clouds_manual_fallback": other_clouds,
+        }
+
     if name == "search_pansou_115":
         keyword = str(args.get("keyword") or "").strip()
         if not keyword:
             raise ValueError("keyword 不能为空")
         limit = int(args.get("limit") or 8)
-        items = await pansou_client.search_115(keyword, limit=limit)
-        return {"keyword": keyword, "count": len(items), "results": items}
+        include_magnet = bool(args.get("include_magnet", True))
+        types = ["115", "magnet", "ed2k"] if include_magnet else ["115"]
+        grouped = await pansou_client.search_types(keyword, cloud_types=types, limit_per_type=limit)
+        res_115 = grouped.get("115") or []
+        out: Dict[str, Any] = {"keyword": keyword, "count": len(res_115), "results": res_115}
+        if include_magnet and (len(res_115) < 3):
+            out["magnet_fallback"] = (grouped.get("magnet") or [])[:5]
+            out["ed2k_fallback"] = (grouped.get("ed2k") or [])[:3]
+        return out
 
     if name == "transfer_115_share":
         share_url = str(args.get("share_url") or "").strip()
@@ -651,6 +1026,33 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             return await poll_mikan_once(target_sub_id=sid or None)
         raise ValueError(f"不支持的 action: {action}")
 
+    if name == "manage_mp_subscriptions":
+        action = str(args.get("action") or "status").strip()
+        sub_id = args.get("sub_id")
+        if action == "status":
+            state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
+            mp_subs = await mp_client.list_subscribes()
+            return {
+                "active_mp_subscribes": len(mp_subs),
+                "poll_interval_minutes": MP_SUB_POLL_MINUTES,
+                "max_per_cycle": MP_SUB_MAX_PER_CYCLE,
+                "last_run": state.get("last_run"),
+                "last_summary": state.get("last_summary", []),
+                "tracked_subs": len(state.get("subs", {})),
+            }
+        if action == "run_now":
+            return await poll_mp_subscriptions_once(target_sub_id=sub_id, dry_run=False)
+        if action == "dry_run":
+            return await poll_mp_subscriptions_once(target_sub_id=sub_id, dry_run=True)
+        if action == "reset_sub":
+            if sub_id is None:
+                raise ValueError("reset_sub 需要提供 sub_id")
+            state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
+            removed = state.get("subs", {}).pop(str(sub_id), None)
+            _save_json(MP_SUB_STATE_FILE, state)
+            return {"reset": removed is not None, "sub_id": sub_id}
+        raise ValueError(f"不支持的 action: {action}")
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -669,12 +1071,15 @@ def _check_auth(authorization: Optional[str], x_api_key: Optional[str]) -> None:
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     subs = _load_json(SUBS_FILE, {})
+    mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
     return {
         "status": "ok",
+        "version": "1.2.0",
         "pansou_configured": bool(PANSOU_USERNAME and PANSOU_PASSWORD),
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "mikan_subscriptions": len(subs),
+        "mp_sub_last_run": mp_state.get("last_run"),
     }
 
 
@@ -708,7 +1113,7 @@ async def mcp_endpoint(
             "result": {
                 "protocolVersion": client_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "media-mcp", "version": "1.1.0"},
+                "serverInfo": {"name": "media-mcp", "version": "1.2.0"},
             },
         }
 

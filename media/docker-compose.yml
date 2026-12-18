@@ -75,6 +75,8 @@ services:
       MP_PASSWORD: ${MP_PASSWORD:-}
       DEFAULT_SAVE_PATH: /待整理
       MIKAN_POLL_MINUTES: "30"
+      MP_SUB_POLL_MINUTES: "60"
+      MP_SUB_MAX_PER_CYCLE: "5"
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     mem_limit: ${MCP_MEM_LIMIT:-192m}
     cpus: ${MCP_CPUS:-0.5}
