@@ -103,17 +103,43 @@ sudo bash media/setup-nginx.sh
 
 ---
 
-## 4. 海外 VPS 播放 302 防 403 说明
+## 4. Emby 302 零带宽直连播放（不走服务器流量）
 
-115 返回的播放直链通常会校验**请求直链的 IP** 与 **实际播放设备的 IP** 是否一致：
-- **情况 A（推荐）**：你的看片设备（或家里软路由）挂了与这台海外 VPS 同出口的代理 → 直接走 **302 重定向**，0 带宽中转消耗，流畅播 4K。
-- **情况 B**：看片设备国内直连不挂代理，如果 302 报 `403`：
-  - 若 VPS 线路好、流量充裕：在 `P115StrmHelper` 中切换为**代理流模式（中转）**，由 VPS 中转视频流，国内直连不报 403；
-  - 若 VPS 流量紧张：保留 VPS 端 MoviePilot 全自动追剧整理进 115，看片端直接用 **VidHub / Infuse / 网易爆米花** 直连 115 播放。
+容器已默认映射 `127.0.0.1:8099` 到 MoviePilot 的 **`Emby 302 反向代理`** 插件端口：
+1. 在 MoviePilot 打开 **我的插件 → `Emby 302 反向代理` → 配置**：
+   - 开启 **启用插件**（可选开启 **外部播放器**）
+   - **Emby 服务器地址**：填 `http://emby:8096`
+   - **代理监听地址**：`0.0.0.0`，**代理监听端口**：`8099`
+   - 保存后确认 `Emby 302 反向代理` 运行中。
+2. 在服务器执行一条命令把 `https://emby.thpvip.com` 切换到 302 反代入口：
+   ```bash
+   sudo bash media/setup-nginx.sh --only emby --use-302
+   ```
+   切换后用客户端（VidHub / Infuse / SenPlayer / Yamby / Hills / Emby Theater）播放时，视频流直接 302 跳转到 115 阿里云 OSS CDN，**不消耗海外 VPS 视频带宽**。
 
 ---
 
-## 5. 日常检查、备份与升级
+## 5. 对话加片 + 蜜柑计划自动追番（`media-mcp`）
+
+`media-mcp` 容器运行在同网络 `http://media-mcp:8080/mcp`（仅内网可见），内置 **PanSou 115 搜索排序、115 分享永久转存、115 离线下载、蜜柑计划追番 30 分钟后台巡检**：
+1. 在服务器用 `init.sh` 写入本地凭据（不会提交 Git），然后重启 `media-mcp`：
+   ```bash
+   sudo bash media/init.sh \
+     --pansou-user moviepilot --pansou-pass 你的PanSou密码 \
+     --mp-user 你的MP管理员 --mp-pass 你的MP密码 --mp-api-token 你的MP_API_TOKEN
+   sudo bash media/update.sh
+   ```
+2. 在 MoviePilot **设定 → 系统 → 智能助手配置** 中：
+   - 填好你的 LLM 提供商（如 DeepSeek / OpenAI 兼容地址 `sub2api` / `cliproxyapi`）和 API Key；
+   - 在 **外部 MCP 工具 → 设置 MCP → 添加服务器**：
+     - 名称：`media-mcp`
+     - 传输类型：`HTTP`
+     - 服务地址：`http://media-mcp:8080/mcp`
+   - 在 **设定 → 消息 & 交互** 绑定你的 Telegram / 微信 ClawBot / QQ，即可随时发一句话自动找片转存入库或追更蜜柑新番。
+
+---
+
+## 6. 日常检查、备份与升级
 
 ```bash
 sudo bash media/verify.sh

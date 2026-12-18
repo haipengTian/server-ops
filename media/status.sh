@@ -9,7 +9,8 @@ compose ps
 
 printf '\n配置概览：\n'
 printf '  MoviePilot：%s | 127.0.0.1:%s | https://%s\n' "$MP_IMAGE" "$MP_HOST_PORT" "$MP_DOMAIN"
-printf '  Emby      ：%s | 127.0.0.1:%s | https://%s\n' "$EMBY_IMAGE" "$EMBY_HOST_PORT" "$EMBY_DOMAIN"
+printf '  Emby      ：%s | 127.0.0.1:%s (302: %s) | https://%s\n' "$EMBY_IMAGE" "$EMBY_HOST_PORT" "$EMBY_302_HOST_PORT" "$EMBY_DOMAIN"
+printf '  media-mcp ：server-ops/media-mcp:local | 127.0.0.1:%s | 内网 http://media-mcp:8080/mcp\n' "$MCP_HOST_PORT"
 printf '  数据目录  ：%s\n' "$MEDIA_DATA_DIR"
 
 if [[ -d $MEDIA_DATA_DIR ]]; then

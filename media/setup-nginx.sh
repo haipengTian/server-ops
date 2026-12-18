@@ -9,14 +9,21 @@ load_env
 [[ -n $CERTBOT_EMAIL ]] || die '请在 media/.env 填写 CERTBOT_EMAIL'
 
 target=all
-if [[ $# -eq 2 && $1 == --only ]]; then
-  case "$2" in
-    mp|emby) target=$2 ;;
-    *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby]' ;;
+use_302=$EMBY_USE_302
+while (($#)); do
+  case "$1" in
+    --only)
+      (($# >= 2)) || die '--only 需要参数 mp 或 emby'
+      case "$2" in
+        mp|emby) target=$2 ;;
+        *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby] [--use-302|--direct-emby]' ;;
+      esac
+      shift 2 ;;
+    --use-302) use_302=true; shift ;;
+    --direct-emby) use_302=false; shift ;;
+    *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby] [--use-302|--direct-emby]' ;;
   esac
-elif [[ $# -ne 0 ]]; then
-  die '用法：sudo bash media/setup-nginx.sh [--only mp|emby]'
-fi
+done
 
 if [[ $target == all || $target == mp ]]; then
   check_mp_http || die "MoviePilot 本地未就绪（127.0.0.1:$MP_HOST_PORT）"
@@ -27,17 +34,24 @@ if [[ $target == all || $target == mp ]]; then
 fi
 
 if [[ $target == all || $target == emby ]]; then
-  check_emby_http || die "Emby 本地未就绪（127.0.0.1:$EMBY_HOST_PORT）"
+  emby_port=$EMBY_HOST_PORT
+  if [[ $use_302 == true ]]; then
+    check_emby_http "$EMBY_302_HOST_PORT" ||
+      die "Emby 302 反向代理端口 127.0.0.1:$EMBY_302_HOST_PORT 未响应，请先在 MoviePilot 启用「Emby 302 反向代理」插件并配置 Emby 地址为 http://emby:8096"
+    emby_port=$EMBY_302_HOST_PORT
+  else
+    check_emby_http "$EMBY_HOST_PORT" || die "Emby 本地未就绪（127.0.0.1:$EMBY_HOST_PORT）"
+  fi
   bash "$OPS_DIR/../nginx/add-site.sh" \
     --domain "$EMBY_DOMAIN" \
-    --upstream "http://127.0.0.1:$EMBY_HOST_PORT" \
+    --upstream "http://127.0.0.1:$emby_port" \
     --email "$CERTBOT_EMAIL"
 fi
 
 printf '\nHTTPS 入口配置完成：\n'
 if [[ $target == all || $target == mp ]]; then
-  printf '  MoviePilot：https://%s\n' "$MP_DOMAIN"
+  printf '  MoviePilot：https://%s -> 127.0.0.1:%s\n' "$MP_DOMAIN" "$MP_HOST_PORT"
 fi
 if [[ $target == all || $target == emby ]]; then
-  printf '  Emby      ：https://%s\n' "$EMBY_DOMAIN"
+  printf '  Emby      ：https://%s -> 127.0.0.1:%s（302 模式：%s）\n' "$EMBY_DOMAIN" "$emby_port" "$use_302"
 fi

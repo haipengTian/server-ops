@@ -12,8 +12,10 @@ require_commands tar
 
 [[ $# == 0 ]] || die '用法：sudo bash media/update.sh'
 
-printf '正在拉取最新镜像（%s / %s）...\n' "$MP_IMAGE" "$EMBY_IMAGE"
-compose pull
+printf '正在拉取镜像并构建 media-mcp（%s / %s）...\n' "$MP_IMAGE" "$EMBY_IMAGE"
+compose pull --ignore-buildable
+compose build media-mcp
+ensure_data_dirs
 
 # 升级前在锁内做一致性备份
 mkdir -p "$MEDIA_DATA_DIR/backups"
@@ -22,7 +24,7 @@ backup=$(mktemp -d "$MEDIA_DATA_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 
 compose stop || true
 tar --numeric-owner -czf "$backup/data.tar.gz" -C "$MEDIA_DATA_DIR" \
-  moviepilot/config emby/config strm
+  moviepilot/config emby/config mcp strm
 tar -tzf "$backup/data.tar.gz" >/dev/null
 install -m 600 "$ENV_FILE" "$backup/deployment.env"
 install -m 644 "$OPS_DIR/docker-compose.yml" "$backup/docker-compose.yml"

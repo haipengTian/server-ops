@@ -7,7 +7,8 @@ source "$(dirname -- "$0")/lib.sh"
 usage() {
   cat <<'EOF'
 用法：
-  sudo bash media/init.sh [--mp-domain 域名] [--emby-domain 域名] [--email 邮箱]
+  sudo bash media/init.sh [--mp-domain 域名] [--emby-domain 域名] [--email 邮箱] \
+    [--pansou-user 账号] [--pansou-pass 密码] [--mp-user 账号] [--mp-pass 密码] [--mp-api-token 令牌]
 
 说明：
   - 首次运行自动生成 media/.env，并尝试从本机 pansou/.env 复用 CERTBOT_EMAIL。
@@ -22,15 +23,25 @@ lock_operation
 ARG_MP_DOMAIN=''
 ARG_EMBY_DOMAIN=''
 ARG_EMAIL=''
+ARG_PANSOU_USER=''
+ARG_PANSOU_PASS=''
+ARG_MP_USER=''
+ARG_MP_PASS=''
+ARG_MP_TOKEN=''
 while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
-    --mp-domain|--emby-domain|--email)
+    --mp-domain|--emby-domain|--email|--pansou-user|--pansou-pass|--mp-user|--mp-pass|--mp-api-token)
       (($# >= 2)) || die "$1 缺少值"
       case "$1" in
         --mp-domain) ARG_MP_DOMAIN=$2 ;;
         --emby-domain) ARG_EMBY_DOMAIN=$2 ;;
         --email) ARG_EMAIL=$2 ;;
+        --pansou-user) ARG_PANSOU_USER=$2 ;;
+        --pansou-pass) ARG_PANSOU_PASS=$2 ;;
+        --mp-user) ARG_MP_USER=$2 ;;
+        --mp-pass) ARG_MP_PASS=$2 ;;
+        --mp-api-token) ARG_MP_TOKEN=$2 ;;
       esac
       shift 2 ;;
     *) die "未知参数：$1（查看用法：sudo bash media/init.sh --help）" ;;
@@ -97,6 +108,11 @@ fi
 if [[ -n $ARG_EMAIL ]]; then
   set_env_key "$ENV_FILE" CERTBOT_EMAIL "$ARG_EMAIL"
 fi
+[[ -z $ARG_PANSOU_USER ]] || set_env_key "$ENV_FILE" PANSOU_USERNAME "$ARG_PANSOU_USER"
+[[ -z $ARG_PANSOU_PASS ]] || set_env_key "$ENV_FILE" PANSOU_PASSWORD "$ARG_PANSOU_PASS"
+[[ -z $ARG_MP_USER ]] || set_env_key "$ENV_FILE" MP_USERNAME "$ARG_MP_USER"
+[[ -z $ARG_MP_PASS ]] || set_env_key "$ENV_FILE" MP_PASSWORD "$ARG_MP_PASS"
+[[ -z $ARG_MP_TOKEN ]] || set_env_key "$ENV_FILE" MP_API_TOKEN "$ARG_MP_TOKEN"
 
 load_env
 if [[ $created == true ]]; then

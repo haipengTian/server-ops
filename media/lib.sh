@@ -52,9 +52,11 @@ load_env() {
     key=${line%%=*}; value=${line#*=}
     case "$key" in
       MP_IMAGE|EMBY_IMAGE|COMPOSE_PROJECT_NAME|TZ|MEDIA_DATA_DIR|MEDIA_WAIT_SECONDS|\
-      MP_HOST_PORT|EMBY_HOST_PORT|MP_DOMAIN|EMBY_DOMAIN|\
-      MP_MEM_LIMIT|MP_CPUS|EMBY_MEM_LIMIT|EMBY_CPUS|\
-      MP_SUPERUSER|MP_SUPERUSER_PASSWORD|MP_API_TOKEN|CERTBOT_EMAIL) ;;
+      MP_HOST_PORT|EMBY_HOST_PORT|EMBY_302_HOST_PORT|EMBY_USE_302|MCP_HOST_PORT|\
+      MP_DOMAIN|EMBY_DOMAIN|\
+      MP_MEM_LIMIT|MP_CPUS|EMBY_MEM_LIMIT|EMBY_CPUS|MCP_MEM_LIMIT|MCP_CPUS|\
+      MP_SUPERUSER|MP_SUPERUSER_PASSWORD|MP_API_TOKEN|MP_USERNAME|MP_PASSWORD|\
+      PANSOU_URL|PANSOU_USERNAME|PANSOU_PASSWORD|MCP_AUTH_TOKEN|CERTBOT_EMAIL) ;;
       *) die "不支持的配置键：$key" ;;
     esac
     [[ ! ${seen[$key]+set} ]] || die "配置键重复：$key"
@@ -80,7 +82,14 @@ load_env() {
 
   validate_port MP_HOST_PORT "$MP_HOST_PORT"
   validate_port EMBY_HOST_PORT "$EMBY_HOST_PORT"
-  [[ $MP_HOST_PORT != "$EMBY_HOST_PORT" ]] || die 'MP_HOST_PORT 与 EMBY_HOST_PORT 不能相同'
+  export EMBY_302_HOST_PORT=${EMBY_302_HOST_PORT:-8099}
+  export EMBY_USE_302=${EMBY_USE_302:-false}
+  export MCP_HOST_PORT=${MCP_HOST_PORT:-8089}
+  validate_port EMBY_302_HOST_PORT "$EMBY_302_HOST_PORT"
+  validate_port MCP_HOST_PORT "$MCP_HOST_PORT"
+  [[ $MP_HOST_PORT != "$EMBY_HOST_PORT" && $MP_HOST_PORT != "$EMBY_302_HOST_PORT" && $EMBY_HOST_PORT != "$EMBY_302_HOST_PORT" ]] ||
+    die 'MP_HOST_PORT、EMBY_HOST_PORT、EMBY_302_HOST_PORT 不能冲突'
+  [[ $EMBY_USE_302 == true || $EMBY_USE_302 == false ]] || die 'EMBY_USE_302 必须是 true 或 false'
 
   validate_domain MP_DOMAIN "$MP_DOMAIN"
   validate_domain EMBY_DOMAIN "$EMBY_DOMAIN"
@@ -90,6 +99,17 @@ load_env() {
   validate_cpus MP_CPUS "$MP_CPUS"
   validate_mem EMBY_MEM_LIMIT "$EMBY_MEM_LIMIT"
   validate_cpus EMBY_CPUS "$EMBY_CPUS"
+  export MCP_MEM_LIMIT=${MCP_MEM_LIMIT:-192m}
+  export MCP_CPUS=${MCP_CPUS:-0.5}
+  validate_mem MCP_MEM_LIMIT "$MCP_MEM_LIMIT"
+  validate_cpus MCP_CPUS "$MCP_CPUS"
+  export PANSOU_URL=${PANSOU_URL:-https://sou.thpvip.com}
+  export PANSOU_USERNAME=${PANSOU_USERNAME:-}
+  export PANSOU_PASSWORD=${PANSOU_PASSWORD:-}
+  export MP_API_TOKEN=${MP_API_TOKEN:-}
+  export MP_USERNAME=${MP_USERNAME:-}
+  export MP_PASSWORD=${MP_PASSWORD:-}
+  export MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
   export CERTBOT_EMAIL=${CERTBOT_EMAIL:-}
 }
 
@@ -106,13 +126,13 @@ check_docker() {
 
 ensure_data_dirs() {
   local sub
-  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config strm strm/movies strm/tv strm/anime backups; do
+  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config mcp strm strm/movies strm/tv strm/anime backups; do
     local target="$MEDIA_DATA_DIR${sub:+/$sub}"
     [[ ! -L $target ]] || die "数据目录不能是符号链接：$target"
   done
   install -d -m 700 "$MEDIA_DATA_DIR" "$MEDIA_DATA_DIR/backups" \
     "$MEDIA_DATA_DIR/moviepilot" "$MEDIA_DATA_DIR/moviepilot/config" "$MEDIA_DATA_DIR/moviepilot/core" \
-    "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config"
+    "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/mcp"
   install -d -m 755 "$MEDIA_DATA_DIR/strm" \
     "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/tv" "$MEDIA_DATA_DIR/strm/anime"
 }
@@ -125,35 +145,47 @@ check_mp_http() {
 }
 
 check_emby_http() {
+  local port=${1:-$EMBY_HOST_PORT} body
+  body=$(curl --noproxy '*' --fail --silent --connect-timeout 3 --max-time 10 \
+    "http://127.0.0.1:$port/System/Ping" 2>/dev/null || true)
+  [[ $body == *Emby* ]]
+}
+
+check_mcp_http() {
   local body
   body=$(curl --noproxy '*' --fail --silent --connect-timeout 3 --max-time 10 \
-    "http://127.0.0.1:$EMBY_HOST_PORT/System/Ping" 2>/dev/null || true)
-  [[ $body == *Emby* ]]
+    "http://127.0.0.1:$MCP_HOST_PORT/health" 2>/dev/null || true)
+  [[ $body == *'"status":"ok"'* || $body == *'"status": "ok"'* ]]
 }
 
 verify_http() {
   check_mp_http || { printf 'MoviePilot 本地 HTTP 未就绪（127.0.0.1:%s）\n' "$MP_HOST_PORT" >&2; return 1; }
-  check_emby_http || { printf 'Emby 本地 HTTP 未就绪（127.0.0.1:%s/System/Ping）\n' "$EMBY_HOST_PORT" >&2; return 1; }
+  check_emby_http "$EMBY_HOST_PORT" || { printf 'Emby 本地 HTTP 未就绪（127.0.0.1:%s/System/Ping）\n' "$EMBY_HOST_PORT" >&2; return 1; }
+  check_mcp_http || { printf 'media-mcp 本地 HTTP 未就绪（127.0.0.1:%s/health）\n' "$MCP_HOST_PORT" >&2; return 1; }
 }
 
 wait_ready() {
   local deadline=$((SECONDS + 10#$MEDIA_WAIT_SECONDS))
-  local mp_ok=0 emby_ok=0
-  printf '等待 MoviePilot 与 Emby 就绪（最长 %s 秒）...\n' "$MEDIA_WAIT_SECONDS"
+  local mp_ok=0 emby_ok=0 mcp_ok=0
+  printf '等待 MoviePilot、Emby 与 media-mcp 就绪（最长 %s 秒）...\n' "$MEDIA_WAIT_SECONDS"
   while (( SECONDS < deadline )); do
     if (( mp_ok == 0 )) && check_mp_http; then
       mp_ok=1
       printf '  [OK] MoviePilot 已响应（127.0.0.1:%s）\n' "$MP_HOST_PORT"
     fi
-    if (( emby_ok == 0 )) && check_emby_http; then
+    if (( emby_ok == 0 )) && check_emby_http "$EMBY_HOST_PORT"; then
       emby_ok=1
       printf '  [OK] Emby 已响应（127.0.0.1:%s）\n' "$EMBY_HOST_PORT"
     fi
-    if (( mp_ok == 1 && emby_ok == 1 )); then
+    if (( mcp_ok == 0 )) && check_mcp_http; then
+      mcp_ok=1
+      printf '  [OK] media-mcp 已响应（127.0.0.1:%s）\n' "$MCP_HOST_PORT"
+    fi
+    if (( mp_ok == 1 && emby_ok == 1 && mcp_ok == 1 )); then
       return 0
     fi
     sleep 3
   done
-  printf '等待超时：MoviePilot=%s Emby=%s。请检查 docker compose 日志。\n' "$mp_ok" "$emby_ok" >&2
+  printf '等待超时：MoviePilot=%s Emby=%s media-mcp=%s。请检查 docker compose 日志。\n' "$mp_ok" "$emby_ok" "$mcp_ok" >&2
   return 1
 }

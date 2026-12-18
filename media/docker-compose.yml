@@ -5,6 +5,8 @@ services:
     security_opt: [no-new-privileges:true]
     ports:
       - "127.0.0.1:${MP_HOST_PORT:-3020}:3000"
+      # Emby 302 反向代理插件独立监听端口（0 带宽中转直连 115 CDN）
+      - "127.0.0.1:${EMBY_302_HOST_PORT:-8099}:8099"
     volumes:
       - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/config:/config:Z
       - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/core:/moviepilot/.cloakbrowser:Z
@@ -46,6 +48,38 @@ services:
     cpus: ${EMBY_CPUS:-2}
     pids_limit: 512
     stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
+  media-mcp:
+    build: ./mcp
+    image: server-ops/media-mcp:local
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-8089}:8080"
+    volumes:
+      - ${MEDIA_DATA_DIR:-/opt/media}/mcp:/data:Z
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MCP_DATA_DIR: /data
+      PANSOU_URL: ${PANSOU_URL:-https://sou.thpvip.com}
+      PANSOU_USERNAME: ${PANSOU_USERNAME:-}
+      PANSOU_PASSWORD: ${PANSOU_PASSWORD:-}
+      MP_INTERNAL_URL: http://moviepilot:3000
+      MP_API_TOKEN: ${MP_API_TOKEN:-}
+      MP_USERNAME: ${MP_USERNAME:-}
+      MP_PASSWORD: ${MP_PASSWORD:-}
+      DEFAULT_SAVE_PATH: /待整理
+      MIKAN_POLL_MINUTES: "30"
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+    mem_limit: ${MCP_MEM_LIMIT:-192m}
+    cpus: ${MCP_CPUS:-0.5}
+    pids_limit: 128
+    stop_grace_period: 15s
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
