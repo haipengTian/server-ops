@@ -799,6 +799,7 @@ class DanmuBridgeClient:
     def __init__(self) -> None:
         # item_id -> (expires_at, xml_str_or_empty)
         self._cache: Dict[str, Tuple[float, str]] = {}
+        self._inflight: Dict[str, asyncio.Lock] = {}
 
     def _api_base(self) -> str:
         base = DANMU_URL.rstrip("/")
@@ -815,6 +816,15 @@ class DanmuBridgeClient:
         if cached and now < cached[0]:
             return cached[1] or None
 
+        lock = self._inflight.setdefault(clean_id, asyncio.Lock())
+        async with lock:
+            now = time.time()
+            cached = self._cache.get(clean_id)
+            if cached and now < cached[0]:
+                return cached[1] or None
+            return await self._fetch_xml_uncached(clean_id)
+
+    async def _fetch_xml_uncached(self, clean_id: str) -> Optional[str]:
         item = await emby_client.get_item(clean_id)
         if not item:
             return None
@@ -840,7 +850,7 @@ class DanmuBridgeClient:
 
         base = self._api_base()
         episode_id: Optional[int] = None
-        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=4.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=5.0)) as client:
             # 1. Try POST /api/v2/match first (best cross-platform accuracy)
             try:
                 m_resp = await client.post(
@@ -852,13 +862,14 @@ class DanmuBridgeClient:
                         "videoDuration": 0,
                         "matchMode": "fileNameOnly",
                     },
+                    timeout=18.0,
                 )
                 if m_resp.status_code == 200:
                     matches = (m_resp.json() or {}).get("matches") or []
                     if matches and matches[0].get("episodeId"):
                         episode_id = int(matches[0]["episodeId"])
             except Exception as exc:
-                logger.debug("danmu-api match failed for %s: %s", match_name, exc)
+                logger.warning("danmu-api match failed for %s: %r", match_name, exc)
 
             # 2. Fallback to GET /api/v2/search/episodes
             if not episode_id:
@@ -866,7 +877,7 @@ class DanmuBridgeClient:
                     params: Dict[str, Any] = {"anime": title}
                     if is_episode and ep > 0:
                         params["episode"] = str(ep)
-                    s_resp = await client.get(f"{base}/api/v2/search/episodes", params=params)
+                    s_resp = await client.get(f"{base}/api/v2/search/episodes", params=params, timeout=18.0)
                     if s_resp.status_code == 200:
                         animes = (s_resp.json() or {}).get("animes") or []
                         for anime in animes:
@@ -880,21 +891,22 @@ class DanmuBridgeClient:
                             if episode_id:
                                 break
                 except Exception as exc:
-                    logger.debug("danmu-api search failed for %s: %s", title, exc)
+                    logger.warning("danmu-api search failed for %s: %r", title, exc)
 
             if not episode_id:
-                self._store_cache(clean_id, "", ttl=600)
+                self._store_cache(clean_id, "", ttl=300)
                 return None
 
             c_resp = await client.get(
                 f"{base}/api/v2/comment/{episode_id}",
                 params={"format": "json", "withRelated": "true"},
+                timeout=35.0,
             )
             if c_resp.status_code != 200:
                 return None
             comments = (c_resp.json() or {}).get("comments") or []
             if not comments:
-                self._store_cache(clean_id, "", ttl=600)
+                self._store_cache(clean_id, "", ttl=300)
                 return None
 
             xml_text = ddp_comments_to_bili_xml(comments)
@@ -2320,8 +2332,8 @@ async def emby_danmu_raw(item_id: str):
     try:
         xml_text = await danmu_bridge.get_xml_for_emby_item(item_id)
     except Exception as exc:
-        logger.warning("Danmu bridge error for item %s: %s", item_id, exc)
-        raise HTTPException(status_code=502, detail="danmu upstream error")
+        logger.warning("Danmu bridge error for item %s: %r", item_id, exc)
+        raise HTTPException(status_code=502, detail=f"danmu upstream error: {type(exc).__name__}")
     if not xml_text:
         raise HTTPException(status_code=404, detail="no danmaku found")
     return Response(

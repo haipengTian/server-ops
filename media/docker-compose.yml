@@ -138,6 +138,11 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       TOKEN: ${DANMU_TOKEN:-87654321}
+      TENCENT_CONCURRENCY: "150"
+      IQIYI_CONCURRENCY: "150"
+      YOUKU_CONCURRENCY: "16"
+      SEARCH_CACHE_MINUTES: "60"
+      COMMENT_CACHE_MINUTES: "360"
     mem_limit: ${DANMU_MEM_LIMIT:-256m}
     cpus: ${DANMU_CPUS:-0.5}
     pids_limit: 128
