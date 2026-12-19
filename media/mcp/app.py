@@ -908,6 +908,8 @@ class OpenListClient:
 
         async with httpx.AsyncClient(timeout=25.0) as client:
             try:
+                # Refresh mount root first so newly created /媒体库 is visible in OpenList cache
+                await self.list_fs(client, OPENLIST_QUARK_MOUNT, refresh=True)
                 top_dirs = await self.list_fs(client, quark_root, refresh=True)
             except Exception as exc:
                 return {"synced": False, "error": f"无法访问 OpenList {quark_root}（请先在 OpenList 挂载夸克TV驱动到 {OPENLIST_QUARK_MOUNT}）：{exc}"}
