@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -272,12 +272,13 @@ def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
 
 
 def build_openlist_strm_url(openlist_file_path: str, sign: str = "") -> str:
-    """Build container-internal OpenList direct 302 URL for a file path like /quark/媒体库/华语电影/foo.mkv."""
-    clean = "/" + openlist_file_path.lstrip("/")
+    """Build container-internal media-mcp fast-probe guard URL that 302-redirects to OpenList."""
+    clean = openlist_file_path.lstrip("/")
     encoded = quote(clean, safe="/")
+    base = f"http://media-mcp:8080/quark-302/{encoded}"
     if sign:
-        return f"{OPENLIST_URL}/d{encoded}?sign={quote(sign, safe=':')}"
-    return f"{OPENLIST_URL}/d{encoded}"
+        return f"{base}?sign={quote(sign, safe=':')}"
+    return base
 
 
 def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional[int]:
@@ -956,13 +957,16 @@ class OpenListClient:
                         created += 1
 
                 # Prune removed Quark-owned .strm files inside this scanned category (never touch 115 .strm!)
-                quark_prefix = f"{OPENLIST_URL}/d{OPENLIST_QUARK_MOUNT}/"
+                quark_prefixes = (
+                    f"{OPENLIST_URL}/d{OPENLIST_QUARK_MOUNT}/",
+                    f"http://media-mcp:8080/quark-302/{OPENLIST_QUARK_MOUNT.lstrip('/')}/",
+                )
                 for existing in local_cat_root.rglob("*.strm"):
                     if existing in active_strms:
                         continue
                     try:
                         content = existing.read_text(encoding="utf-8").strip()
-                        if content.startswith(quark_prefix):
+                        if content.startswith(quark_prefixes):
                             existing.unlink()
                             removed += 1
                     except Exception:
@@ -1691,6 +1695,19 @@ def _check_auth(authorization: Optional[str], x_api_key: Optional[str]) -> None:
         token = x_api_key.strip()
     if token != MCP_AUTH_TOKEN:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.api_route("/quark-302/{file_path:path}", methods=["GET", "HEAD"])
+async def quark_302_proxy(file_path: str, request: Request, sign: str = ""):
+    """Fail-fast for Emby's overseas ffprobe (Lavf/ffmpeg) so PlaybackInfo returns in <0.2s, while 302-redirecting real playback."""
+    ua = (request.headers.get("user-agent") or "").lower()
+    if "lavf" in ua or "ffmpeg" in ua or "ffprobe" in ua:
+        return JSONResponse(status_code=403, content={"detail": "skip overseas ffprobe"})
+    encoded = quote("/" + file_path.lstrip("/"), safe="/")
+    target = f"{OPENLIST_URL}/d{encoded}"
+    if sign:
+        target += f"?sign={quote(sign, safe=':')}"
+    return RedirectResponse(url=target, status_code=302)
 
 
 @app.get("/health")

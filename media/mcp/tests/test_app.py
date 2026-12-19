@@ -41,7 +41,7 @@ def test_quark_helpers():
     assert local == "tv/国产剧"
 
     strm_url = mod.build_openlist_strm_url("/quark/媒体库/华语电影/流浪地球.mkv", sign="abc:0")
-    assert strm_url.startswith("http://openlist:5244/d/quark/")
+    assert strm_url.startswith("http://media-mcp:8080/quark-302/quark/")
     assert strm_url.endswith(".mkv?sign=abc:0")
 
 
