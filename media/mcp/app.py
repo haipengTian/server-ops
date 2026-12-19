@@ -42,6 +42,8 @@ OPENLIST_URL = os.environ.get("OPENLIST_INTERNAL_URL", "http://openlist:5244").r
 OPENLIST_QUARK_MOUNT = "/" + os.environ.get("OPENLIST_QUARK_MOUNT", "/quark").strip("/")
 OPENLIST_USERNAME = os.environ.get("OPENLIST_USERNAME", "")
 OPENLIST_PASSWORD = os.environ.get("OPENLIST_PASSWORD", "")
+EMBY_URL = os.environ.get("EMBY_INTERNAL_URL", "http://emby:8096").rstrip("/")
+EMBY_API_KEY = os.environ.get("EMBY_API_KEY", "")
 QUARK_COOKIE_FILE = Path(os.environ.get("QUARK_COOKIE_FILE", "/data/quark.cookie"))
 QUARK_STRM_MIN_BYTES = max(1, int(os.environ.get("QUARK_STRM_MIN_MB", "50"))) * 1024 * 1024
 QUARK_STRM_POLL_MINUTES = max(5, int(os.environ.get("QUARK_STRM_POLL_MINUTES", "30")))
@@ -966,6 +968,18 @@ class OpenListClient:
                     except Exception:
                         pass
 
+        emby_refreshed = False
+        if (created > 0 or updated > 0 or removed > 0) and EMBY_API_KEY:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as emby_cli:
+                    r = await emby_cli.post(
+                        f"{EMBY_URL}/emby/Library/Refresh",
+                        headers={"X-Emby-Token": EMBY_API_KEY},
+                    )
+                    emby_refreshed = r.status_code in (200, 204)
+            except Exception as exc:
+                errors.append(f"emby_refresh: {exc}")
+
         return {
             "synced": True,
             "categories": scanned_categories,
@@ -973,6 +987,7 @@ class OpenListClient:
             "updated": updated,
             "unchanged": skipped,
             "removed": removed,
+            "emby_refreshed": emby_refreshed,
             "errors": errors,
         }
 
@@ -1689,6 +1704,7 @@ async def health() -> Dict[str, Any]:
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "quark_cookie_configured": bool(_read_quark_cookie()),
+        "emby_refresh_configured": bool(EMBY_API_KEY),
         "mikan_subscriptions": len(subs),
         "mp_sub_last_run": mp_state.get("last_run"),
     }

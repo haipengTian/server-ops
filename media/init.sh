@@ -9,7 +9,7 @@ usage() {
 用法：
   sudo bash media/init.sh [--mp-domain 域名] [--emby-domain 域名] [--email 邮箱] \
     [--pansou-user 账号] [--pansou-pass 密码] [--mp-user 账号] [--mp-pass 密码] [--mp-api-token 令牌] \
-    [--openlist-user 账号] [--openlist-pass 密码]
+    [--openlist-user 账号] [--openlist-pass 密码] [--emby-api-key 密钥]
 
 说明：
   - 首次运行自动生成 media/.env，并尝试从本机 pansou/.env 复用 CERTBOT_EMAIL。
@@ -31,10 +31,11 @@ ARG_MP_PASS=''
 ARG_MP_TOKEN=''
 ARG_OL_USER=''
 ARG_OL_PASS=''
+ARG_EMBY_KEY=''
 while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
-    --mp-domain|--emby-domain|--email|--pansou-user|--pansou-pass|--mp-user|--mp-pass|--mp-api-token|--openlist-user|--openlist-pass)
+    --mp-domain|--emby-domain|--email|--pansou-user|--pansou-pass|--mp-user|--mp-pass|--mp-api-token|--openlist-user|--openlist-pass|--emby-api-key)
       (($# >= 2)) || die "$1 缺少值"
       case "$1" in
         --mp-domain) ARG_MP_DOMAIN=$2 ;;
@@ -47,6 +48,7 @@ while (($#)); do
         --mp-api-token) ARG_MP_TOKEN=$2 ;;
         --openlist-user) ARG_OL_USER=$2 ;;
         --openlist-pass) ARG_OL_PASS=$2 ;;
+        --emby-api-key) ARG_EMBY_KEY=$2 ;;
       esac
       shift 2 ;;
     *) die "未知参数：$1（查看用法：sudo bash media/init.sh --help）" ;;
@@ -120,6 +122,7 @@ fi
 [[ -z $ARG_MP_TOKEN ]] || set_env_key "$ENV_FILE" MP_API_TOKEN "$ARG_MP_TOKEN"
 [[ -z $ARG_OL_USER ]] || set_env_key "$ENV_FILE" OPENLIST_USERNAME "$ARG_OL_USER"
 [[ -z $ARG_OL_PASS ]] || set_env_key "$ENV_FILE" OPENLIST_PASSWORD "$ARG_OL_PASS"
+[[ -z $ARG_EMBY_KEY ]] || set_env_key "$ENV_FILE" EMBY_API_KEY "$ARG_EMBY_KEY"
 
 load_env
 if [[ $created == true ]]; then
