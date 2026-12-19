@@ -119,6 +119,24 @@ def test_ddp_comments_to_bili_xml():
     assert "skip" not in xml
 
 
+def test_normalize_quark_strm_rel_parts():
+    assert mod.clean_quark_show_name("D 斗破苍穹 1-4季+特别篇") == "斗破苍穹"
+    assert mod.clean_quark_show_name("斗破苍穹 (2017)") == "斗破苍穹 (2017)"
+    assert mod.normalize_quark_strm_rel_parts(["D 斗破苍穹 1-4季+特别篇", "第01季", "第01话 超清(720P).mp4"], True) == [
+        "斗破苍穹", "Season 1", "第01话 超清(720P).mp4"
+    ]
+    assert mod.normalize_quark_strm_rel_parts(["D 斗破苍穹 1-4季+特别篇", "第02季", "01.mp4"], True) == [
+        "斗破苍穹", "Season 2", "01.mp4"
+    ]
+    assert mod.normalize_quark_strm_rel_parts(["D 斗破苍穹 1-4季+特别篇", "斗破苍穹缘起4K", "01.mp4"], True) == [
+        "斗破苍穹", "Season 0", "斗破苍穹缘起4K - 01.mp4"
+    ]
+    assert mod.normalize_quark_strm_rel_parts(["完美世界 (2021)", "劇场版 ⑨刧燓兲", "movie.mkv"], True) == [
+        "完美世界 (2021)", "Season 0", "劇场版 ⑨刧燓兲 - movie.mkv"
+    ]
+    assert mod.normalize_quark_strm_rel_parts(["星际穿越.mp4"], False) == ["星际穿越.mp4"]
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -127,4 +145,5 @@ if __name__ == "__main__":
     test_non_feature_filtering_and_extra_penalty()
     test_pipeline_diagnosis()
     test_ddp_comments_to_bili_xml()
+    test_normalize_quark_strm_rel_parts()
     print("ALL_MCP_TESTS_OK")

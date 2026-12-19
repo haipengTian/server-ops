@@ -32,7 +32,7 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -314,6 +314,89 @@ def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
     if any(k in name or k in desc for k in ("动漫", "番", "动画", "剧场")):
         return "日番"
     return "国产剧"
+
+
+QUARK_TV_CATEGORIES = {"国产剧", "欧美剧", "亚洲剧", "国漫", "日番", "其他动画", "纪录片", "综艺", "儿童"}
+CN_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+SEASON_DIR_RE = re.compile(
+    r"(?i)^(?:第\s*0*(\d{1,2})\s*[季部]|第([一二三四五六七八九十]{1,2})[季部]|S(?:eason)?\s*0*(\d{1,2}))$"
+)
+SPECIAL_DIR_RE = re.compile(
+    r"(?i)(?:特别篇|番外|剧场版|劇场版|缘起|三年之约|沙之澜歌|前传|后传|SP\d*|OVA|OAD|Specials?)"
+)
+
+
+def _cn_to_int(s: str) -> Optional[int]:
+    if not s:
+        return None
+    if s in CN_NUM_MAP:
+        return CN_NUM_MAP[s]
+    if s.startswith("十") and len(s) == 2 and s[1] in CN_NUM_MAP:
+        return 10 + CN_NUM_MAP[s[1]]
+    return None
+
+
+def clean_quark_show_name(raw: str) -> str:
+    """Strip common Quark anti-ban prefixes and noisy pack suffixes from a top-level show folder."""
+    s = (raw or "").strip()
+    if not s:
+        return s
+    # Keep already-standard "片名 (YYYY)" folders untouched
+    if re.search(r"\(\d{4}\)\s*$", s):
+        return s
+    # Strip single-letter anti-ban prefixes like "D 斗破苍穹..." or "W 完美世界..."
+    s = re.sub(r"^[A-Za-z][.\-_ ]+(?=[\u4e00-\u9fff])", "", s).strip()
+    # Strip bracketed tags and common pack suffixes
+    s = re.sub(r"[【\[][^】\]]*[】\]]", " ", s)
+    s = re.sub(
+        r"(?i)[\s._\-]*(?:\d+\s*[-~至到]\s*\d+\s*季|\+?特别篇|\+?剧场版|\+?OVA|全集|合集|4K|2160P|1080P|HDR\d*|WEB-DL|高码|国漫|更新至.*|更至.*).*$",
+        "",
+        s,
+    ).strip(" ._-+")
+    return s or raw.strip()
+
+
+def normalize_quark_strm_rel_parts(rel_parts: List[str], is_tv_category: bool) -> List[str]:
+    """Normalize Quark relative path segments into clean Emby-friendly Show/Season N/file.strm."""
+    if not rel_parts:
+        return rel_parts
+    if not is_tv_category or len(rel_parts) == 1:
+        return rel_parts
+
+    show_dir = clean_quark_show_name(rel_parts[0])
+    filename = rel_parts[-1]
+    mid_dirs = rel_parts[1:-1]
+
+    if not mid_dirs:
+        return [show_dir, filename]
+
+    season_folder = ""
+    special_label = ""
+    for seg in mid_dirs:
+        seg_s = seg.strip()
+        m = SEASON_DIR_RE.match(seg_s)
+        if m:
+            num = int(m.group(1)) if m.group(1) else (_cn_to_int(m.group(2)) if m.group(2) else int(m.group(3)))
+            if num and num > 0:
+                season_folder = f"Season {num}"
+                continue
+        if SPECIAL_DIR_RE.search(seg_s):
+            season_folder = "Season 0"
+            special_label = seg_s
+            continue
+
+    if season_folder == "Season 0" and special_label:
+        # Prefix generic filenames like "01.mp4" so multiple specials don't collide in Season 0
+        stem = Path(filename).stem
+        ext = Path(filename).suffix
+        if special_label not in stem:
+            filename = f"{special_label} - {stem}{ext}"
+        return [show_dir, "Season 0", filename]
+
+    if season_folder:
+        return [show_dir, season_folder, filename]
+
+    return [show_dir] + mid_dirs + [filename]
 
 
 def build_openlist_strm_url(openlist_file_path: str, sign: str = "") -> str:
@@ -992,12 +1075,77 @@ class QuarkClient:
             cur_fid = matched if matched else await self._mkdir(client, cur_fid, seg)
         return cur_fid
 
+    async def rename_path(self, full_path: str, new_name: str) -> Dict[str, Any]:
+        """Rename a file or directory on Quark Drive via PC API."""
+        parts = [p for p in full_path.strip("/").split("/") if p]
+        clean_new = new_name.strip().replace("/", " ").replace("\\", " ")
+        if not parts or not clean_new:
+            raise ValueError("full_path 与 new_name 不能为空")
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            cur_fid = "0"
+            for seg in parts[:-1]:
+                items = await self._list_dir(client, cur_fid)
+                matched = next(
+                    (str(it["fid"]) for it in items if it.get("dir") and str(it.get("file_name") or "") == seg),
+                    None,
+                )
+                if not matched:
+                    raise RuntimeError(f"夸克目录不存在：{seg} ({full_path})")
+                cur_fid = matched
+            siblings = await self._list_dir(client, cur_fid)
+            target = next((it for it in siblings if str(it.get("file_name") or "") == parts[-1]), None)
+            if not target:
+                raise RuntimeError(f"夸克路径不存在：{full_path}")
+            resp = await client.post(
+                f"{self.BASE}/1/clouddrive/file/rename",
+                headers=self._headers(),
+                params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+                json={"fid": str(target["fid"]), "file_name": clean_new},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("code") not in (0, None) and body.get("status") != 200:
+                raise RuntimeError(f"夸克重命名失败：{body.get('message') or body}")
+            return {"renamed": True, "from": full_path, "to": "/" + "/".join(parts[:-1] + [clean_new])}
+
+    async def _share_detail(
+        self, client: httpx.AsyncClient, pwd_id: str, stoken: str, pdir_fid: str = "0"
+    ) -> List[Dict[str, Any]]:
+        det_resp = await client.get(
+            f"{self.BASE}/1/clouddrive/share/sharepage/detail",
+            headers=self._headers(),
+            params={
+                "pr": "ucpro",
+                "fr": "pc",
+                "pwd_id": pwd_id,
+                "stoken": stoken,
+                "pdir_fid": pdir_fid,
+                "_page": 1,
+                "_size": 100,
+            },
+        )
+        det_resp.raise_for_status()
+        det_body = det_resp.json()
+        return (det_body.get("data") or {}).get("list") or []
+
     async def transfer_share(
-        self, share_url: str, category: str = "华语电影", passcode: str = "", media_type: str = "电影"
+        self,
+        share_url: str,
+        category: str = "华语电影",
+        passcode: str = "",
+        media_type: str = "电影",
+        title: str = "",
+        year: str = "",
     ) -> Dict[str, Any]:
         pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
         canon_cat, local_rel = resolve_quark_category(category, media_type=media_type)
-        quark_target_dir = f"/媒体库/{canon_cat}"
+        clean_title = re.sub(r'[\\/:*?"<>|]+', " ", (title or "").strip()).strip()
+        clean_year = str(year or "").strip()
+        if clean_title and clean_year.isdigit() and len(clean_year) == 4 and clean_year not in clean_title:
+            std_folder = f"{clean_title} ({clean_year})"
+        else:
+            std_folder = clean_title
+        quark_target_dir = f"/媒体库/{canon_cat}/{std_folder}" if std_folder else f"/媒体库/{canon_cat}"
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             # 1. Exchange pwd_id for stoken
@@ -1019,35 +1167,29 @@ class QuarkClient:
             if not stoken:
                 raise RuntimeError(f"夸克分享解析失败（可能已失效或提取码错误）：{tok_body.get('message') or tok_body}")
 
-            # 2. Fetch share root items
-            det_resp = await client.get(
-                f"{self.BASE}/1/clouddrive/share/sharepage/detail",
-                headers=self._headers(),
-                params={
-                    "pr": "ucpro",
-                    "fr": "pc",
-                    "pwd_id": pwd_id,
-                    "stoken": stoken,
-                    "pdir_fid": "0",
-                    "_page": 1,
-                    "_size": 50,
-                },
-            )
-            det_resp.raise_for_status()
-            det_body = det_resp.json()
-            raw_list = (det_body.get("data") or {}).get("list") or []
+            # 2. Fetch share root items (unwrap single obfuscated root folder when standard title is provided)
+            source_pdir = "0"
+            raw_list = await self._share_detail(client, pwd_id, stoken, pdir_fid="0")
             if not raw_list:
                 raise RuntimeError("夸克分享内无文件")
+            if std_folder and len(raw_list) == 1 and bool(raw_list[0].get("dir")) and raw_list[0].get("fid"):
+                inner = await self._share_detail(client, pwd_id, stoken, pdir_fid=str(raw_list[0]["fid"]))
+                if inner:
+                    source_pdir = str(raw_list[0]["fid"])
+                    raw_list = inner
 
             fid_list: List[str] = []
             tok_list: List[str] = []
             saved_names: List[str] = []
             skipped_junk: List[str] = []
+            skipped_archives = 0
             for it in raw_list:
                 fname = str(it.get("file_name") or "")
                 is_dir = bool(it.get("dir"))
                 ext = Path(fname).suffix.lower()
                 if not is_dir and ext in SKIP_SAVE_EXTS:
+                    if ext in {".rar", ".zip", ".7z"}:
+                        skipped_archives += 1
                     continue
                 if is_non_feature_media(fname):
                     skipped_junk.append(fname)
@@ -1060,7 +1202,7 @@ class QuarkClient:
             if not fid_list:
                 raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有压缩包/预告片/垃圾文件）")
 
-            # 3. Ensure target folder /媒体库/<canon_cat>
+            # 3. Ensure target folder /媒体库/<canon_cat>[/<std_folder>]
             to_pdir_fid = await self.ensure_dir(client, quark_target_dir)
 
             # 4. Save shared files
@@ -1081,7 +1223,7 @@ class QuarkClient:
                     "to_pdir_fid": to_pdir_fid,
                     "pwd_id": pwd_id,
                     "stoken": stoken,
-                    "pdir_fid": "0",
+                    "pdir_fid": source_pdir,
                     "scene": "link",
                 },
             )
@@ -1116,6 +1258,7 @@ class QuarkClient:
             "local_strm_dir": str(STRM_MEDIA_ROOT / local_rel),
             "items": saved_names,
             "skipped_junk": skipped_junk,
+            "skipped_archives": skipped_archives,
         }
 
 
@@ -1239,8 +1382,10 @@ class OpenListClient:
                     errors.append(f"{cat_name}: {exc}")
                     continue
 
+                is_tv_cat = cat_name in QUARK_TV_CATEGORIES
                 for ol_file_path, rel_parts, _size, sign in videos:
-                    strm_rel = Path(*rel_parts).with_suffix(".strm")
+                    norm_parts = normalize_quark_strm_rel_parts(rel_parts, is_tv_category=is_tv_cat)
+                    strm_rel = Path(*norm_parts).with_suffix(".strm")
                     strm_path = local_cat_root / strm_rel
                     strm_path.parent.mkdir(parents=True, exist_ok=True)
                     url = build_openlist_strm_url(ol_file_path, sign=sign)
@@ -1257,7 +1402,7 @@ class OpenListClient:
                     else:
                         strm_path.write_text(url + "\n", encoding="utf-8")
                         created += 1
-                        created_names.append(f"{cat_name}/{'/'.join(rel_parts)}")
+                        created_names.append(f"{cat_name}/{'/'.join(norm_parts)}")
 
                 # Prune removed Quark-owned .strm files inside this scanned category (never touch 115 .strm!)
                 quark_prefixes = tuple(
@@ -1279,6 +1424,19 @@ class OpenListClient:
                             removed += 1
                     except Exception:
                         pass
+
+                # Clean up any empty subdirectories left behind after pruning old Quark STRM paths
+                if removed > 0:
+                    for d in sorted(
+                        (p for p in local_cat_root.rglob("*") if p.is_dir()),
+                        key=lambda x: len(x.parts),
+                        reverse=True,
+                    ):
+                        try:
+                            if not any(d.iterdir()):
+                                d.rmdir()
+                        except Exception:
+                            pass
 
         emby_refreshed = False
         if (created > 0 or updated > 0 or removed > 0) and EMBY_API_KEY:
@@ -1553,7 +1711,12 @@ async def poll_mp_subscriptions_once(
                     elif ctype == "quark" and quark_enabled:
                         cat = infer_category_from_mp_sub(sub)
                         res = await quark_client.transfer_share(
-                            cand["url"], category=cat, passcode=cand.get("password", ""), media_type=mtype
+                            cand["url"],
+                            category=cat,
+                            passcode=cand.get("password", ""),
+                            media_type=mtype,
+                            title=name,
+                            year=year,
                         )
                         if res.get("saved"):
                             rec["fulfilled_at"] = now_ts
@@ -2025,7 +2188,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "transfer_quark_share",
-        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）直接秒转存到用户的夸克 SVIP 对应分类目录（/媒体库/<分类>），并立刻通过 OpenList 自动生成 .strm 写入 Emby 媒体库，走 302 零服务器带宽直连播放。常规电影/剧集/动漫/纪录片均可使用；注意敏感隐私资源不要用夸克，改用 115 磁力离线。",
+        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）秒转存到夸克 SVIP 对应分类标准目录（/媒体库/<分类>/<片名 (年份)>），自动剥离火星文/防和谐外层目录并规范 Season 1~N / Season 0 结构生成 .strm 入库 Emby。调用时请务必传入标准中文 title 和 year（如有），避免 Emby 刮削错乱；隐私资源改用 115 磁力离线。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2035,6 +2198,8 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "目标分类名，支持：华语电影、外语电影、动画电影、国产剧、欧美剧、亚洲剧、国漫、日番、其他动画、纪录片、综艺、儿童",
                     "default": "华语电影",
                 },
+                "title": {"type": "string", "description": "强烈建议填标准片名（如：斗破苍穹、完美世界、星际穿越），用于创建规范目录避免火星文导致刮削失败", "default": ""},
+                "year": {"type": "string", "description": "可选：4 位首播/上映年份（如 2017、2021）", "default": ""},
                 "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
             },
             "required": ["share_url"],
@@ -2187,9 +2352,13 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         share_url = str(args.get("share_url") or "").strip()
         category = str(args.get("category") or "华语电影").strip()
         passcode = str(args.get("passcode") or "").strip()
+        title = str(args.get("title") or "").strip()
+        year = str(args.get("year") or "").strip()
         if not share_url:
             raise ValueError("share_url 不能为空")
-        save_res = await quark_client.transfer_share(share_url, category=category, passcode=passcode)
+        save_res = await quark_client.transfer_share(
+            share_url, category=category, passcode=passcode, title=title, year=year
+        )
         # Trigger immediate OpenList STRM sync for that category so Emby picks it up in ~10s
         canon_cat, _ = resolve_quark_category(category)
         try:
