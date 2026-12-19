@@ -12,10 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -30,7 +31,7 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -48,6 +49,8 @@ OPENLIST_USERNAME = os.environ.get("OPENLIST_USERNAME", "")
 OPENLIST_PASSWORD = os.environ.get("OPENLIST_PASSWORD", "")
 EMBY_URL = os.environ.get("EMBY_INTERNAL_URL", "http://emby:8096").rstrip("/")
 EMBY_API_KEY = os.environ.get("EMBY_API_KEY", "")
+DANMU_URL = os.environ.get("DANMU_INTERNAL_URL", "http://danmu-api:9321").rstrip("/")
+DANMU_TOKEN = os.environ.get("DANMU_TOKEN", "87654321").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 QUARK_COOKIE_FILE = Path(os.environ.get("QUARK_COOKIE_FILE", "/data/quark.cookie"))
@@ -746,6 +749,166 @@ class EmbyClient:
             items = body.get("Items")
             return items if isinstance(items, list) else []
 
+    async def get_item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        if not EMBY_API_KEY or not item_id.strip():
+            return None
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{EMBY_URL}/emby/Items",
+                headers={"X-Emby-Token": EMBY_API_KEY},
+                params={
+                    "Ids": item_id.strip(),
+                    "Fields": "OriginalTitle,ProductionYear,SeriesName,ParentIndexNumber,IndexNumber",
+                },
+            )
+            resp.raise_for_status()
+            items = (resp.json() or {}).get("Items") or []
+            return items[0] if items else None
+
+
+XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def ddp_comments_to_bili_xml(comments: List[Dict[str, Any]]) -> str:
+    """Convert DanDanPlay JSON comments to standard Bilibili/emby-plugin-danmu XML."""
+    parts = ['<?xml version="1.0" encoding="utf-8"?><i>']
+    for cm in comments:
+        text = XML_CTRL_RE.sub("", str(cm.get("m") or "")).strip()
+        if not text:
+            continue
+        p_raw = str(cm.get("p") or "")
+        segs = [s.strip() for s in p_raw.split(",")]
+        if len(segs) < 3:
+            continue
+        try:
+            t_sec = float(segs[0])
+            if t_sec < 0:
+                continue
+        except ValueError:
+            continue
+        mode = segs[1] if segs[1] in ("1", "4", "5") else "1"
+        color = segs[2] if segs[2].isdigit() else "16777215"
+        parts.append(f'<d p="{t_sec:.2f},{mode},25,{color},0,0,0,0">{xml_escape(text)}</d>')
+    parts.append("</i>")
+    return "".join(parts)
+
+
+class DanmuBridgeClient:
+    """Bridges Emby /api/danmu/{itemId}/raw to self-hosted danmu-api (DanDanPlay v2)."""
+
+    def __init__(self) -> None:
+        # item_id -> (expires_at, xml_str_or_empty)
+        self._cache: Dict[str, Tuple[float, str]] = {}
+
+    def _api_base(self) -> str:
+        base = DANMU_URL.rstrip("/")
+        if DANMU_TOKEN and DANMU_TOKEN != "87654321":
+            return f"{base}/{DANMU_TOKEN.strip('/')}"
+        return base
+
+    async def get_xml_for_emby_item(self, item_id: str) -> Optional[str]:
+        clean_id = item_id.strip()
+        if not clean_id or not DANMU_URL or not EMBY_API_KEY:
+            return None
+        now = time.time()
+        cached = self._cache.get(clean_id)
+        if cached and now < cached[0]:
+            return cached[1] or None
+
+        item = await emby_client.get_item(clean_id)
+        if not item:
+            return None
+
+        itype = str(item.get("Type") or "")
+        is_episode = itype.lower() == "episode"
+        title = str(item.get("SeriesName") or item.get("Name") or "").strip() if is_episode else str(item.get("Name") or "").strip()
+        year = item.get("ProductionYear")
+        season = int(item.get("ParentIndexNumber") or 0)
+        ep = int(item.get("IndexNumber") or 0)
+        if not title:
+            return None
+
+        if is_episode:
+            if season > 0 and ep > 0:
+                match_name = f"{title} S{season:02d}E{ep:02d}.mp4"
+            elif ep > 0:
+                match_name = f"{title} E{ep:02d}.mp4"
+            else:
+                match_name = f"{title}.mp4"
+        else:
+            match_name = f"{title} ({year}).mp4" if year else f"{title}.mp4"
+
+        base = self._api_base()
+        episode_id: Optional[int] = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=4.0)) as client:
+            # 1. Try POST /api/v2/match first (best cross-platform accuracy)
+            try:
+                m_resp = await client.post(
+                    f"{base}/api/v2/match",
+                    json={
+                        "fileName": match_name,
+                        "fileHash": "",
+                        "fileSize": 0,
+                        "videoDuration": 0,
+                        "matchMode": "fileNameOnly",
+                    },
+                )
+                if m_resp.status_code == 200:
+                    matches = (m_resp.json() or {}).get("matches") or []
+                    if matches and matches[0].get("episodeId"):
+                        episode_id = int(matches[0]["episodeId"])
+            except Exception as exc:
+                logger.debug("danmu-api match failed for %s: %s", match_name, exc)
+
+            # 2. Fallback to GET /api/v2/search/episodes
+            if not episode_id:
+                try:
+                    params: Dict[str, Any] = {"anime": title}
+                    if is_episode and ep > 0:
+                        params["episode"] = str(ep)
+                    s_resp = await client.get(f"{base}/api/v2/search/episodes", params=params)
+                    if s_resp.status_code == 200:
+                        animes = (s_resp.json() or {}).get("animes") or []
+                        for anime in animes:
+                            eps = anime.get("episodes") or []
+                            if not eps:
+                                continue
+                            if is_episode and ep > 0 and len(eps) >= ep:
+                                episode_id = int(eps[ep - 1].get("episodeId") or eps[0].get("episodeId") or 0) or None
+                            else:
+                                episode_id = int(eps[0].get("episodeId") or 0) or None
+                            if episode_id:
+                                break
+                except Exception as exc:
+                    logger.debug("danmu-api search failed for %s: %s", title, exc)
+
+            if not episode_id:
+                self._store_cache(clean_id, "", ttl=600)
+                return None
+
+            c_resp = await client.get(
+                f"{base}/api/v2/comment/{episode_id}",
+                params={"format": "json", "withRelated": "true"},
+            )
+            if c_resp.status_code != 200:
+                return None
+            comments = (c_resp.json() or {}).get("comments") or []
+            if not comments:
+                self._store_cache(clean_id, "", ttl=600)
+                return None
+
+            xml_text = ddp_comments_to_bili_xml(comments)
+            self._store_cache(clean_id, xml_text, ttl=6 * 3600)
+            return xml_text
+
+    def _store_cache(self, key: str, value: str, ttl: int) -> None:
+        if len(self._cache) >= 128:
+            now = time.time()
+            self._cache = {k: v for k, v in self._cache.items() if now < v[0]}
+            if len(self._cache) >= 128:
+                self._cache.clear()
+        self._cache[key] = (time.time() + ttl, value)
+
 
 class QuarkClient:
     BASE = "https://drive-pc.quark.cn"
@@ -1126,6 +1289,7 @@ class OpenListClient:
 pansou_client = PanSouClient()
 mp_client = MoviePilotClient()
 emby_client = EmbyClient()
+danmu_bridge = DanmuBridgeClient()
 quark_client = QuarkClient()
 openlist_client = OpenListClient()
 mikan_poll_lock = asyncio.Lock()
@@ -2147,6 +2311,26 @@ async def quark_302_proxy(file_path: str, request: Request, sign: str = ""):
     return RedirectResponse(url=target, status_code=302)
 
 
+@app.get("/api/danmu/{item_id}/raw")
+@app.get("/emby/api/danmu/{item_id}/raw")
+async def emby_danmu_raw(item_id: str):
+    """Emby-plugin-danmu compatible XML endpoint backed by self-hosted danmu-api."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id or ""):
+        raise HTTPException(status_code=400, detail="invalid item_id")
+    try:
+        xml_text = await danmu_bridge.get_xml_for_emby_item(item_id)
+    except Exception as exc:
+        logger.warning("Danmu bridge error for item %s: %s", item_id, exc)
+        raise HTTPException(status_code=502, detail="danmu upstream error")
+    if not xml_text:
+        raise HTTPException(status_code=404, detail="no danmaku found")
+    return Response(
+        content=xml_text.encode("utf-8"),
+        media_type="application/xml; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     subs = _load_json(SUBS_FILE, {})
@@ -2159,6 +2343,7 @@ async def health() -> Dict[str, Any]:
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "quark_cookie_configured": bool(_read_quark_cookie()),
         "emby_refresh_configured": bool(EMBY_API_KEY),
+        "danmu_bridge_enabled": bool(DANMU_URL and EMBY_API_KEY),
         "telegram_alert_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
         "quark_min_mb": QUARK_STRM_MIN_BYTES // (1024 * 1024),
         "mikan_subscriptions": len(subs),

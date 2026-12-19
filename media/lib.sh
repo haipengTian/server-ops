@@ -51,12 +51,13 @@ load_env() {
     [[ $line == *=* ]] || die '.env 格式须为 KEY=value'
     key=${line%%=*}; value=${line#*=}
     case "$key" in
-      MP_IMAGE|EMBY_IMAGE|OPENLIST_IMAGE|COMPOSE_PROJECT_NAME|TZ|MEDIA_DATA_DIR|MEDIA_WAIT_SECONDS|\
-      MP_HOST_PORT|EMBY_HOST_PORT|EMBY_302_HOST_PORT|EMBY_USE_302|OPENLIST_HOST_PORT|MCP_HOST_PORT|\
+      MP_IMAGE|EMBY_IMAGE|OPENLIST_IMAGE|DANMU_IMAGE|COMPOSE_PROJECT_NAME|TZ|MEDIA_DATA_DIR|MEDIA_WAIT_SECONDS|\
+      MP_HOST_PORT|EMBY_HOST_PORT|EMBY_302_HOST_PORT|EMBY_USE_302|OPENLIST_HOST_PORT|MCP_HOST_PORT|DANMU_HOST_PORT|\
       MP_DOMAIN|EMBY_DOMAIN|OPENLIST_DOMAIN|\
-      MP_MEM_LIMIT|MP_CPUS|EMBY_MEM_LIMIT|EMBY_CPUS|OPENLIST_MEM_LIMIT|OPENLIST_CPUS|MCP_MEM_LIMIT|MCP_CPUS|\
+      MP_MEM_LIMIT|MP_CPUS|EMBY_MEM_LIMIT|EMBY_CPUS|OPENLIST_MEM_LIMIT|OPENLIST_CPUS|MCP_MEM_LIMIT|MCP_CPUS|DANMU_MEM_LIMIT|DANMU_CPUS|\
       MP_SUPERUSER|MP_SUPERUSER_PASSWORD|MP_API_TOKEN|MP_USERNAME|MP_PASSWORD|\
-      OPENLIST_USERNAME|OPENLIST_PASSWORD|EMBY_API_KEY|\
+      OPENLIST_USERNAME|OPENLIST_PASSWORD|EMBY_API_KEY|DANMU_TOKEN|QUARK_STRM_MIN_MB|\
+      TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|\
       PANSOU_URL|PANSOU_USERNAME|PANSOU_PASSWORD|MCP_AUTH_TOKEN|CERTBOT_EMAIL) ;;
       *) die "不支持的配置键：$key" ;;
     esac
@@ -76,6 +77,8 @@ load_env() {
   [[ $EMBY_IMAGE =~ ^[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$ ]] || die "EMBY_IMAGE 格式无效：$EMBY_IMAGE"
   export OPENLIST_IMAGE=${OPENLIST_IMAGE:-openlistteam/openlist:latest}
   [[ $OPENLIST_IMAGE =~ ^[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$ ]] || die "OPENLIST_IMAGE 格式无效：$OPENLIST_IMAGE"
+  export DANMU_IMAGE=${DANMU_IMAGE:-logvar/danmu-api:latest}
+  [[ $DANMU_IMAGE =~ ^[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$ ]] || die "DANMU_IMAGE 格式无效：$DANMU_IMAGE"
   [[ $COMPOSE_PROJECT_NAME =~ ^[a-z][a-z0-9_-]{2,40}$ ]] || die 'COMPOSE_PROJECT_NAME 无效'
   [[ $TZ =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || die 'TZ 时区格式无效'
   [[ $MEDIA_DATA_DIR =~ ^/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+$ ]] || die 'MEDIA_DATA_DIR 应为无空白、无 .. 的专用绝对路径'
@@ -89,9 +92,11 @@ load_env() {
   export EMBY_USE_302=${EMBY_USE_302:-false}
   export OPENLIST_HOST_PORT=${OPENLIST_HOST_PORT:-5244}
   export MCP_HOST_PORT=${MCP_HOST_PORT:-8089}
+  export DANMU_HOST_PORT=${DANMU_HOST_PORT:-9321}
   validate_port EMBY_302_HOST_PORT "$EMBY_302_HOST_PORT"
   validate_port OPENLIST_HOST_PORT "$OPENLIST_HOST_PORT"
   validate_port MCP_HOST_PORT "$MCP_HOST_PORT"
+  validate_port DANMU_HOST_PORT "$DANMU_HOST_PORT"
   [[ $MP_HOST_PORT != "$EMBY_HOST_PORT" && $MP_HOST_PORT != "$EMBY_302_HOST_PORT" && $EMBY_HOST_PORT != "$EMBY_302_HOST_PORT" && $OPENLIST_HOST_PORT != "$MCP_HOST_PORT" ]] ||
     die '服务端口存在冲突，请检查 .env 端口设置'
   [[ $EMBY_USE_302 == true || $EMBY_USE_302 == false ]] || die 'EMBY_USE_302 必须是 true 或 false'
@@ -114,6 +119,11 @@ load_env() {
   export MCP_CPUS=${MCP_CPUS:-0.5}
   validate_mem MCP_MEM_LIMIT "$MCP_MEM_LIMIT"
   validate_cpus MCP_CPUS "$MCP_CPUS"
+  export DANMU_MEM_LIMIT=${DANMU_MEM_LIMIT:-256m}
+  export DANMU_CPUS=${DANMU_CPUS:-0.5}
+  validate_mem DANMU_MEM_LIMIT "$DANMU_MEM_LIMIT"
+  validate_cpus DANMU_CPUS "$DANMU_CPUS"
+  export DANMU_TOKEN=${DANMU_TOKEN:-87654321}
   export PANSOU_URL=${PANSOU_URL:-https://sou.thpvip.com}
   export PANSOU_USERNAME=${PANSOU_USERNAME:-}
   export PANSOU_PASSWORD=${PANSOU_PASSWORD:-}
@@ -140,7 +150,7 @@ check_docker() {
 
 ensure_data_dirs() {
   local sub
-  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config openlist mcp backups \
+  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config openlist mcp danmu danmu/cache backups \
     strm strm/movies strm/movies/华语电影 strm/movies/外语电影 strm/movies/动画电影 \
     strm/tv strm/tv/国产剧 strm/tv/欧美剧 strm/tv/亚洲剧 strm/tv/国漫 strm/tv/日番 strm/tv/其他动画 strm/tv/纪录片 strm/tv/综艺 strm/tv/儿童 \
     strm/anime strm/study; do
@@ -149,7 +159,8 @@ ensure_data_dirs() {
   done
   install -d -m 700 "$MEDIA_DATA_DIR" "$MEDIA_DATA_DIR/backups" \
     "$MEDIA_DATA_DIR/moviepilot" "$MEDIA_DATA_DIR/moviepilot/config" "$MEDIA_DATA_DIR/moviepilot/core" \
-    "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/openlist" "$MEDIA_DATA_DIR/mcp"
+    "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/openlist" "$MEDIA_DATA_DIR/mcp" \
+    "$MEDIA_DATA_DIR/danmu" "$MEDIA_DATA_DIR/danmu/cache"
   # OpenList v4.1+ 以容器内固定 UID/GID 1001:1001 运行
   chown -R 1001:1001 "$MEDIA_DATA_DIR/openlist"
   install -d -m 755 \

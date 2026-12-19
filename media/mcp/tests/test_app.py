@@ -106,6 +106,19 @@ def test_pipeline_diagnosis():
     assert stage2 == "emby_ready"
 
 
+def test_ddp_comments_to_bili_xml():
+    xml = mod.ddp_comments_to_bili_xml([
+        {"p": "12.5,1,16777215,u1", "m": "前方高能 <100%> & 测试"},
+        {"p": "bad,1,0", "m": "skip"},
+        {"p": "30.0,5,16711680,u2", "m": "顶部弹幕"},
+    ])
+    assert xml.startswith('<?xml version="1.0" encoding="utf-8"?><i>')
+    assert 'p="12.50,1,25,16777215,0,0,0,0"' in xml
+    assert "前方高能 &lt;100%&gt; &amp; 测试" in xml
+    assert 'p="30.00,5,25,16711680,0,0,0,0"' in xml
+    assert "skip" not in xml
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -113,4 +126,5 @@ if __name__ == "__main__":
     test_parse_mikan_rss_and_filters()
     test_non_feature_filtering_and_extra_penalty()
     test_pipeline_diagnosis()
+    test_ddp_comments_to_bili_xml()
     print("ALL_MCP_TESTS_OK")

@@ -104,6 +104,8 @@ services:
       OPENLIST_PASSWORD: ${OPENLIST_PASSWORD:-}
       EMBY_INTERNAL_URL: http://emby:8096
       EMBY_API_KEY: ${EMBY_API_KEY:-}
+      DANMU_INTERNAL_URL: http://danmu-api:9321
+      DANMU_TOKEN: ${DANMU_TOKEN:-87654321}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       QUARK_COOKIE_FILE: /data/quark.cookie
@@ -117,6 +119,27 @@ services:
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     mem_limit: ${MCP_MEM_LIMIT:-192m}
     cpus: ${MCP_CPUS:-0.5}
+    pids_limit: 128
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
+  danmu-api:
+    image: ${DANMU_IMAGE:-logvar/danmu-api:latest}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${DANMU_HOST_PORT:-9321}:9321"
+    volumes:
+      - ${MEDIA_DATA_DIR:-/opt/media}/danmu/cache:/app/.cache:Z
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      TOKEN: ${DANMU_TOKEN:-87654321}
+    mem_limit: ${DANMU_MEM_LIMIT:-256m}
+    cpus: ${DANMU_CPUS:-0.5}
     pids_limit: 128
     stop_grace_period: 15s
     logging:
