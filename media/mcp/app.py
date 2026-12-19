@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import hashlib
 import json
 import logging
@@ -767,11 +768,12 @@ class EmbyClient:
 
 
 XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+DANMU_MAX_COMMENTS = max(500, int(os.environ.get("DANMU_MAX_COMMENTS", "3500")))
 
 
-def ddp_comments_to_bili_xml(comments: List[Dict[str, Any]]) -> str:
-    """Convert DanDanPlay JSON comments to standard Bilibili/emby-plugin-danmu XML."""
-    parts = ['<?xml version="1.0" encoding="utf-8"?><i>']
+def ddp_comments_to_bili_xml(comments: List[Dict[str, Any]], max_comments: int = DANMU_MAX_COMMENTS) -> str:
+    """Convert DanDanPlay JSON comments to standard Bilibili/emby-plugin-danmu XML (evenly sampled to avoid multi-MB transfers)."""
+    parsed: List[Tuple[float, str, str, str]] = []
     for cm in comments:
         text = XML_CTRL_RE.sub("", str(cm.get("m") or "")).strip()
         if not text:
@@ -788,6 +790,15 @@ def ddp_comments_to_bili_xml(comments: List[Dict[str, Any]]) -> str:
             continue
         mode = segs[1] if segs[1] in ("1", "4", "5") else "1"
         color = segs[2] if segs[2].isdigit() else "16777215"
+        parsed.append((t_sec, mode, color, text))
+
+    if max_comments > 0 and len(parsed) > max_comments:
+        parsed.sort(key=lambda x: x[0])
+        step = len(parsed) / float(max_comments)
+        parsed = [parsed[int(i * step)] for i in range(max_comments)]
+
+    parts = ['<?xml version="1.0" encoding="utf-8"?><i>']
+    for t_sec, mode, color, text in parsed:
         parts.append(f'<d p="{t_sec:.2f},{mode},25,{color},0,0,0,0">{xml_escape(text)}</d>')
     parts.append("</i>")
     return "".join(parts)
@@ -2325,7 +2336,7 @@ async def quark_302_proxy(file_path: str, request: Request, sign: str = ""):
 
 @app.get("/api/danmu/{item_id}/raw")
 @app.get("/emby/api/danmu/{item_id}/raw")
-async def emby_danmu_raw(item_id: str):
+async def emby_danmu_raw(item_id: str, request: Request):
     """Emby-plugin-danmu compatible XML endpoint backed by self-hosted danmu-api."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id or ""):
         raise HTTPException(status_code=400, detail="invalid item_id")
@@ -2336,10 +2347,22 @@ async def emby_danmu_raw(item_id: str):
         raise HTTPException(status_code=502, detail=f"danmu upstream error: {type(exc).__name__}")
     if not xml_text:
         raise HTTPException(status_code=404, detail="no danmaku found")
+    raw_bytes = xml_text.encode("utf-8")
+    accept_enc = (request.headers.get("accept-encoding") or "").lower()
+    if "gzip" in accept_enc:
+        return Response(
+            content=gzip.compress(raw_bytes, compresslevel=6),
+            media_type="application/xml; charset=utf-8",
+            headers={
+                "Content-Encoding": "gzip",
+                "Vary": "Accept-Encoding",
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
     return Response(
-        content=xml_text.encode("utf-8"),
+        content=raw_bytes,
         media_type="application/xml; charset=utf-8",
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers={"Cache-Control": "public, max-age=3600", "Vary": "Accept-Encoding"},
     )
 
 
