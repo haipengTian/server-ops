@@ -76,9 +76,41 @@ def test_parse_mikan_rss_and_filters():
     assert mod._matches_filters(eps[0]["title"], "喵萌 简日", "繁日")
 
 
+def test_non_feature_filtering_and_extra_penalty():
+    assert mod.is_non_feature_media("PV/[DBD-Raws][Conan][PV][02].mkv") is True
+    assert mod.is_non_feature_media("menu/[DBD-Raws][Conan][menu][01].mkv") is True
+    assert mod.is_non_feature_media("特典映像/Tokuten.mkv") is True
+    assert mod.is_non_feature_media("SP01.mkv") is True
+    assert mod.is_non_feature_media("NCOP_01.mkv") is True
+    assert mod.is_non_feature_media("名侦探柯南 - S01E1197 - 第 1197 集.mkv") is False
+    assert mod.is_non_feature_media("星际穿越.2014.4K.WEB-DL.mp4") is False
+
+    raw = [
+        {"url": "https://115cdn.com/s/bdextra?password=1111", "note": "柯南剧场版29 正片+SP+特典映像 1080P BDRip", "datetime": "2026-12-10T00:00:00Z"},
+        {"url": "https://115cdn.com/s/cleanweb?password=2222", "note": "柯南剧场版29 1080P WEB-DL 简繁中字", "datetime": "2026-12-10T00:00:00Z"},
+    ]
+    ranked = mod.rank_pansou_results(raw, limit=5, cloud_type="115")
+    assert ranked[0]["url"].endswith("cleanweb?password=2222")
+
+
+def test_pipeline_diagnosis():
+    stage, diag, _ = mod._diagnose_pipeline(
+        "名侦探柯南", [], [], [{"name": "a"}], [], [{"src": "x"}], {"count": 0}, {"ready_to_play": False}
+    )
+    assert stage == "transfer_failed_in_pending"
+    assert "整理失败" in diag
+
+    stage2, _, _ = mod._diagnose_pipeline(
+        "星际穿越", [], [], [], [], [], {"count": 1}, {"ready_to_play": True, "movies": 1, "series": 0, "episodes": 0}
+    )
+    assert stage2 == "emby_ready"
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
     test_subscription_candidate_matching()
     test_parse_mikan_rss_and_filters()
+    test_non_feature_filtering_and_extra_penalty()
+    test_pipeline_diagnosis()
     print("ALL_MCP_TESTS_OK")

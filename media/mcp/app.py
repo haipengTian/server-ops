@@ -28,6 +28,9 @@ STRM_MEDIA_ROOT = Path(os.environ.get("STRM_MEDIA_ROOT", "/media"))
 SUBS_FILE = DATA_DIR / "mikan_subs.json"
 SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
+ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
+
+APP_VERSION = "1.5.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -45,8 +48,10 @@ OPENLIST_USERNAME = os.environ.get("OPENLIST_USERNAME", "")
 OPENLIST_PASSWORD = os.environ.get("OPENLIST_PASSWORD", "")
 EMBY_URL = os.environ.get("EMBY_INTERNAL_URL", "http://emby:8096").rstrip("/")
 EMBY_API_KEY = os.environ.get("EMBY_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 QUARK_COOKIE_FILE = Path(os.environ.get("QUARK_COOKIE_FILE", "/data/quark.cookie"))
-QUARK_STRM_MIN_BYTES = max(1, int(os.environ.get("QUARK_STRM_MIN_MB", "50"))) * 1024 * 1024
+QUARK_STRM_MIN_BYTES = max(1, int(os.environ.get("QUARK_STRM_MIN_MB", "100"))) * 1024 * 1024
 QUARK_STRM_POLL_MINUTES = max(5, int(os.environ.get("QUARK_STRM_POLL_MINUTES", "30")))
 
 DEFAULT_SAVE_PATH = os.environ.get("DEFAULT_SAVE_PATH", "/待整理")
@@ -166,7 +171,14 @@ JUNK_KEYWORDS = (
 )
 HD_MARKERS = ("4K", "2160P", "1080P", "WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX", "HDR", "高码", "蓝光")
 ARCHIVE_MARKERS = ("压缩包", "解压", "RAR", "ZIP", "7Z", "分卷")
+EXTRA_HEAVY_MARKERS = ("特典", "特典映像", "BDMV", "原盘", "MENU", "扫图", "+SP", "SP+")
 PACK_MARKERS = ("全集", "合集", "全季", "打包", "01-", "1-", "S01-", "001-")
+NON_FEATURE_RE = re.compile(
+    r"(?i)(?:^|[/\\\[\(._\-\s])"
+    r"(?:PV|CM|NCOP|NCED|MENU|TRAILER|SAMPLE|PREVIEW|TOKUTEN|FEATURETTE|MAKING|CREDITLESS|BONUS|EXTRAS?|SCANS|CDs|SP\d*)"
+    r"(?:[/\\\]\)._\-\s\d]|$)"
+    r"|(?:特典|预告|花絮|菜单|片头|片尾|广告|宣传片|试看|扫图)"
+)
 HEX40_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
 YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 NORM_RE = re.compile(r"[\s\-_.:：·,，。!！?？()（）\[\]【】《》'\"/\\]+")
@@ -214,6 +226,34 @@ def _format_size(num_bytes: int) -> str:
 
 def _norm_text(text: str) -> str:
     return NORM_RE.sub("", text or "").lower()
+
+
+def is_non_feature_media(name_or_path: str) -> bool:
+    """Detect trailers, PVs, CMs, Blu-ray menus, NCOP/NCED, scans, and bonus extras."""
+    if not name_or_path:
+        return False
+    parts = [p for p in re.split(r"[/\\]+", str(name_or_path)) if p]
+    return any(bool(NON_FEATURE_RE.search(p)) for p in parts)
+
+
+async def send_telegram_alert(text: str) -> bool:
+    """Send a short alert to Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured."""
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and text.strip()):
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "text": text.strip()[:3800],
+                    "disable_web_page_preview": True,
+                },
+            )
+            return resp.status_code == 200
+    except Exception as exc:
+        logger.debug("Telegram alert skipped/failed: %s", exc)
+        return False
 
 
 def _item_key(cloud_type: str, url: str) -> str:
@@ -319,6 +359,8 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
         score += 10
     if any(k in upper or k in note for k in ARCHIVE_MARKERS):
         score -= 35
+    if any(k in upper or k in note for k in EXTRA_HEAVY_MARKERS):
+        score -= 25
     if re.search(r"(?<![A-Z])DV(?![A-Z])", upper) and "HDR" not in upper:
         score -= 20
 
@@ -654,6 +696,56 @@ class MoviePilotClient:
             json_body={"path": path.rstrip("/") or DEFAULT_SAVE_PATH},
         )
 
+    async def search_transfer_history(self, title: str = "", count: int = 30) -> List[Dict[str, Any]]:
+        if not MP_API_TOKEN:
+            return []
+        params: Dict[str, Any] = {"page": 1, "count": max(1, min(count, 100))}
+        if title.strip():
+            params["title"] = title.strip()
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{MP_URL}/api/v1/history/transfer",
+                headers={"X-API-KEY": MP_API_TOKEN},
+                params=params,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            data = body.get("data") or {}
+            items = data.get("list") if isinstance(data, dict) else data
+            return items if isinstance(items, list) else []
+
+
+class EmbyClient:
+    async def refresh_library(self) -> bool:
+        if not EMBY_API_KEY:
+            return False
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.post(
+                f"{EMBY_URL}/emby/Library/Refresh",
+                headers={"X-Emby-Token": EMBY_API_KEY},
+            )
+            return r.status_code in (200, 204)
+
+    async def search_items(self, keyword: str, limit: int = 25) -> List[Dict[str, Any]]:
+        if not EMBY_API_KEY or not keyword.strip():
+            return []
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{EMBY_URL}/emby/Items",
+                headers={"X-Emby-Token": EMBY_API_KEY},
+                params={
+                    "SearchTerm": keyword.strip(),
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Movie,Series,Episode",
+                    "Fields": "Path,RunTimeTicks,MediaSources",
+                    "Limit": max(1, min(limit, 50)),
+                },
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            items = body.get("Items")
+            return items if isinstance(items, list) else []
+
 
 class QuarkClient:
     BASE = "https://drive-pc.quark.cn"
@@ -764,11 +856,15 @@ class QuarkClient:
             fid_list: List[str] = []
             tok_list: List[str] = []
             saved_names: List[str] = []
+            skipped_junk: List[str] = []
             for it in raw_list:
                 fname = str(it.get("file_name") or "")
                 is_dir = bool(it.get("dir"))
                 ext = Path(fname).suffix.lower()
                 if not is_dir and ext in SKIP_SAVE_EXTS:
+                    continue
+                if is_non_feature_media(fname):
+                    skipped_junk.append(fname)
                     continue
                 if it.get("fid") and it.get("share_fid_token"):
                     fid_list.append(str(it["fid"]))
@@ -776,7 +872,7 @@ class QuarkClient:
                     saved_names.append(fname)
 
             if not fid_list:
-                raise RuntimeError("夸克分享里没有可播放的视频或目录（仅有压缩包或垃圾文件）")
+                raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有压缩包/预告片/垃圾文件）")
 
             # 3. Ensure target folder /媒体库/<canon_cat>
             to_pdir_fid = await self.ensure_dir(client, quark_target_dir)
@@ -833,6 +929,7 @@ class QuarkClient:
             "quark_dir": quark_target_dir,
             "local_strm_dir": str(STRM_MEDIA_ROOT / local_rel),
             "items": saved_names,
+            "skipped_junk": skipped_junk,
         }
 
 
@@ -881,7 +978,13 @@ class OpenListClient:
         return (body.get("data") or {}).get("content") or []
 
     async def _walk_videos(
-        self, client: httpx.AsyncClient, ol_path: str, rel_parts: List[str], depth: int, out: List[Tuple[str, List[str], int, str]]
+        self,
+        client: httpx.AsyncClient,
+        ol_path: str,
+        rel_parts: List[str],
+        depth: int,
+        out: List[Tuple[str, List[str], int, str]],
+        stats: Optional[Dict[str, int]] = None,
     ) -> None:
         if depth > 6:
             return
@@ -890,15 +993,24 @@ class OpenListClient:
             name = str(item.get("name") or "").strip()
             if not name or name.startswith("."):
                 continue
+            if is_non_feature_media(name):
+                if stats is not None:
+                    stats["filtered_non_feature"] = stats.get("filtered_non_feature", 0) + 1
+                continue
             child_ol = f"{ol_path.rstrip('/')}/{name}"
             if item.get("is_dir"):
-                await self._walk_videos(client, child_ol, rel_parts + [name], depth + 1, out)
+                await self._walk_videos(client, child_ol, rel_parts + [name], depth + 1, out, stats=stats)
             else:
                 ext = Path(name).suffix.lower()
                 size = int(item.get("size") or 0)
                 sign = str(item.get("sign") or "").strip()
-                if ext in VIDEO_EXTS and (size == 0 or size >= QUARK_STRM_MIN_BYTES):
-                    out.append((child_ol, rel_parts + [name], size, sign))
+                if ext not in VIDEO_EXTS:
+                    continue
+                if size > 0 and size < QUARK_STRM_MIN_BYTES:
+                    if stats is not None:
+                        stats["filtered_small"] = stats.get("filtered_small", 0) + 1
+                    continue
+                out.append((child_ol, rel_parts + [name], size, sign))
 
     async def sync_quark_strm(self, only_category: str = "") -> Dict[str, Any]:
         """Scan OpenList /quark/媒体库/<category> and write .strm files into /media/... for Emby."""
@@ -907,6 +1019,8 @@ class OpenListClient:
         updated = 0
         skipped = 0
         removed = 0
+        created_names: List[str] = []
+        filter_stats: Dict[str, int] = {"filtered_non_feature": 0, "filtered_small": 0}
         errors: List[str] = []
         active_strms: set[Path] = set()
         scanned_categories: List[str] = []
@@ -934,7 +1048,7 @@ class OpenListClient:
 
                 videos: List[Tuple[str, List[str], int, str]] = []
                 try:
-                    await self._walk_videos(client, f"{quark_root}/{cat_name}", [], 0, videos)
+                    await self._walk_videos(client, f"{quark_root}/{cat_name}", [], 0, videos, stats=filter_stats)
                 except Exception as exc:
                     errors.append(f"{cat_name}: {exc}")
                     continue
@@ -957,6 +1071,7 @@ class OpenListClient:
                     else:
                         strm_path.write_text(url + "\n", encoding="utf-8")
                         created += 1
+                        created_names.append(f"{cat_name}/{'/'.join(rel_parts)}")
 
                 # Prune removed Quark-owned .strm files inside this scanned category (never touch 115 .strm!)
                 quark_prefixes = tuple(
@@ -982,14 +1097,16 @@ class OpenListClient:
         emby_refreshed = False
         if (created > 0 or updated > 0 or removed > 0) and EMBY_API_KEY:
             try:
-                async with httpx.AsyncClient(timeout=10.0) as emby_cli:
-                    r = await emby_cli.post(
-                        f"{EMBY_URL}/emby/Library/Refresh",
-                        headers={"X-Emby-Token": EMBY_API_KEY},
-                    )
-                    emby_refreshed = r.status_code in (200, 204)
+                emby_refreshed = await emby_client.refresh_library()
             except Exception as exc:
                 errors.append(f"emby_refresh: {exc}")
+
+        if created > 0:
+            preview = "\n".join(f"• {n}" for n in created_names[:8])
+            more = f"\n…等共 {created} 个文件" if created > 8 else ""
+            await send_telegram_alert(
+                f"✅ 夸克网盘新入库 Emby（{created} 个 STRM，刷库={'成功' if emby_refreshed else '跳过'}）：\n{preview}{more}"
+            )
 
         return {
             "synced": True,
@@ -998,6 +1115,9 @@ class OpenListClient:
             "updated": updated,
             "unchanged": skipped,
             "removed": removed,
+            "filtered_non_feature": filter_stats["filtered_non_feature"],
+            "filtered_small": filter_stats["filtered_small"],
+            "min_file_size_mb": QUARK_STRM_MIN_BYTES // (1024 * 1024),
             "emby_refreshed": emby_refreshed,
             "errors": errors,
         }
@@ -1005,6 +1125,7 @@ class OpenListClient:
 
 pansou_client = PanSouClient()
 mp_client = MoviePilotClient()
+emby_client = EmbyClient()
 quark_client = QuarkClient()
 openlist_client = OpenListClient()
 mikan_poll_lock = asyncio.Lock()
@@ -1302,6 +1423,299 @@ async def check_and_organize_pending_once(path: str = DEFAULT_SAVE_PATH) -> Dict
     }
 
 
+def _scan_local_strms(keyword: str, limit: int = 15) -> Dict[str, Any]:
+    """Find matching .strm files under STRM_MEDIA_ROOT and classify source (115 vs quark)."""
+    norm_kw = _norm_text(keyword)
+    if not norm_kw or not STRM_MEDIA_ROOT.exists():
+        return {"count": 0, "sources": {}, "samples": []}
+    matched: List[str] = []
+    sources: Dict[str, int] = {}
+    for p in STRM_MEDIA_ROOT.rglob("*.strm"):
+        try:
+            rel = p.relative_to(STRM_MEDIA_ROOT).as_posix()
+        except Exception:
+            rel = str(p)
+        if norm_kw not in _norm_text(rel):
+            continue
+        src = "other"
+        try:
+            content = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if "P115StrmHelper" in content or "115" in content:
+                src = "115"
+            elif "/d/quark/" in content or "quark" in content:
+                src = "quark"
+        except Exception:
+            pass
+        sources[src] = sources.get(src, 0) + 1
+        if len(matched) < limit:
+            matched.append(rel)
+    return {"count": sum(sources.values()), "sources": sources, "samples": matched}
+
+
+def _diagnose_pipeline(
+    keyword: str,
+    subs: List[Dict[str, Any]],
+    offline: List[Dict[str, Any]],
+    pending: List[Dict[str, Any]],
+    succeeded: List[Dict[str, Any]],
+    failed: List[Dict[str, Any]],
+    local_strm: Dict[str, Any],
+    emby_summary: Dict[str, Any],
+) -> Tuple[str, str, str]:
+    emby_ready = bool(emby_summary.get("ready_to_play"))
+    strm_count = int(local_strm.get("count") or 0)
+    if emby_ready:
+        detail = f"电影 {emby_summary['movies']} 部 / 剧集 {emby_summary['series']} 部 / 分集 {emby_summary['episodes']} 集"
+        if failed:
+            return (
+                "emby_partial_with_failures",
+                f"✅ Emby 已可观看（{detail}），但另有 {len(failed)} 条整理失败记录停留在 115:/待整理",
+                "已入库部分可直接观看；若缺集/缺剧场版，可查看 failed_samples 或在 MoviePilot 历史记录手动识别。",
+            )
+        return (
+            "emby_ready",
+            f"✅ 已入库 Emby，可直接观看（{detail}）",
+            "直接在 Emby 或播放器里播放即可。",
+        )
+    if strm_count > 0:
+        return (
+            "strm_ready_waiting_emby",
+            f"⏳ 已生成 {strm_count} 个本地 .strm 文件，但 Emby 暂未搜到对应条目",
+            "等待 Emby 实时监视生效，或调用 sync_quark_strm / 在 Emby 手动刷新媒体库。",
+        )
+    if failed and pending:
+        return (
+            "transfer_failed_in_pending",
+            f"⚠️ 卡在识别整理阶段：有 {len(failed)} 条整理失败记录，文件仍停在 115:/待整理（{len(pending)} 项）",
+            "常见原因是文件名缺少清晰年份或剧名，请在 MoviePilot「历史记录 → 整理记录」点手动识别，或重新搜索标准命名资源。",
+        )
+    if pending:
+        return (
+            "waiting_organize",
+            f"⏳ 文件已到达 115:/待整理（{len(pending)} 项），等待自动整理入库",
+            "后台每 15 分钟自动整理一次；想立刻入库可调用 manage_mp_subscriptions(action='organize_now')。",
+        )
+    if offline:
+        return (
+            "offline_downloading",
+            f"⏳ 正在 115 离线下载中（匹配 {len(offline)} 条任务）",
+            "等待离线完成后会自动进入 115:/待整理 并整理入库；若长期 0% 可换源或用夸克分享。",
+        )
+    if subs:
+        return (
+            "subscribed_searching",
+            f"🔍 已在 MoviePilot 订阅列表（{len(subs)} 条），等待自动搜源转存",
+            "后台每小时自动按 115分享 → 磁力 → 夸克 三级兜底拉片；也可直接让我现在搜片转存。",
+        )
+    return (
+        "not_found",
+        f"❌ 全链路暂未发现与「{keyword}」相关的订阅、转存、STRM 或 Emby 记录",
+        "可以直接告诉我片名，我先帮你用 PanSou 搜片再转存入库。",
+    )
+
+
+async def check_media_pipeline(keyword: str) -> Dict[str, Any]:
+    """Inspect a title across the full pipeline: MP Sub -> 115 Offline -> /待整理 -> Transfer History -> STRM -> Emby."""
+    kw = keyword.strip()
+    if not kw:
+        raise ValueError("keyword 不能为空")
+    norm_kw = _norm_text(kw)
+    stage_errors: Dict[str, str] = {}
+
+    # 1. MoviePilot subscriptions + local state
+    matched_subs: List[Dict[str, Any]] = []
+    if MP_API_TOKEN:
+        try:
+            mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}})
+            sub_records = mp_state.get("subs") or {}
+            for s in await mp_client.list_subscribes():
+                sname = str(s.get("name") or "")
+                if norm_kw in _norm_text(sname):
+                    rec = sub_records.get(str(s.get("id"))) or {}
+                    matched_subs.append(
+                        {
+                            "id": s.get("id"),
+                            "name": sname,
+                            "year": s.get("year"),
+                            "type": s.get("type"),
+                            "season": s.get("season"),
+                            "state": s.get("state"),
+                            "total_episode": s.get("total_episode"),
+                            "lack_episode": s.get("lack_episode"),
+                            "last_auto_type": rec.get("last_type"),
+                            "last_auto_title": rec.get("last_title"),
+                            "last_checked": rec.get("last_checked"),
+                        }
+                    )
+        except Exception as exc:
+            stage_errors["mp_subscriptions"] = str(exc)
+
+    # 2. 115 offline tasks
+    matched_offline: List[Dict[str, Any]] = []
+    if MP_USERNAME and MP_PASSWORD:
+        try:
+            off_resp = await mp_client.list_offline_tasks(limit=30)
+            tasks = (off_resp.get("data") or {}).get("tasks") if isinstance(off_resp.get("data"), dict) else off_resp.get("data")
+            if isinstance(tasks, list):
+                for t in tasks:
+                    tname = str(t.get("name") or t.get("url") or "")
+                    if norm_kw in _norm_text(tname):
+                        matched_offline.append(
+                            {
+                                "name": tname,
+                                "status": t.get("status"),
+                                "percent": t.get("percentDone") or t.get("percent"),
+                            }
+                        )
+        except Exception as exc:
+            stage_errors["offline_115"] = str(exc)
+
+    # 3. 115 /待整理 pending items
+    matched_pending: List[Dict[str, Any]] = []
+    if MP_API_TOKEN:
+        try:
+            for it in await mp_client.list_115_dir(DEFAULT_SAVE_PATH):
+                iname = str(it.get("name") or "")
+                if norm_kw in _norm_text(iname):
+                    matched_pending.append(
+                        {
+                            "name": iname,
+                            "type": it.get("type"),
+                            "size": _format_size(int(it.get("size") or 0)),
+                        }
+                    )
+        except Exception as exc:
+            stage_errors["pending_115"] = str(exc)
+
+    # 4. MoviePilot transfer history (succeeded vs failed)
+    succeeded_hist: List[Dict[str, Any]] = []
+    failed_hist: List[Dict[str, Any]] = []
+    if MP_API_TOKEN:
+        try:
+            hist = await mp_client.search_transfer_history(title=kw, count=50)
+            for h in hist:
+                entry = {
+                    "date": h.get("date"),
+                    "title": h.get("title"),
+                    "se": f"{h.get('seasons') or ''}{h.get('episodes') or ''}",
+                    "src": h.get("src"),
+                    "dest": h.get("dest"),
+                    "errmsg": h.get("errmsg") or "",
+                }
+                if h.get("status"):
+                    succeeded_hist.append(entry)
+                else:
+                    failed_hist.append(entry)
+        except Exception as exc:
+            stage_errors["transfer_history"] = str(exc)
+
+    # 5. Local .strm files
+    local_strm = _scan_local_strms(kw)
+
+    # 6. Emby library items
+    emby_summary: Dict[str, Any] = {
+        "ready_to_play": False,
+        "movies": 0,
+        "series": 0,
+        "episodes": 0,
+        "samples": [],
+    }
+    if EMBY_API_KEY:
+        try:
+            eitems = await emby_client.search_items(kw, limit=30)
+            for it in eitems:
+                itype = str(it.get("Type") or "")
+                if itype == "Movie":
+                    emby_summary["movies"] += 1
+                elif itype == "Series":
+                    emby_summary["series"] += 1
+                elif itype == "Episode":
+                    emby_summary["episodes"] += 1
+                if len(emby_summary["samples"]) < 8:
+                    ticks = int(it.get("RunTimeTicks") or 0)
+                    emby_summary["samples"].append(
+                        {
+                            "type": itype,
+                            "name": it.get("Name"),
+                            "year": it.get("ProductionYear"),
+                            "duration_min": round(ticks / 600_000_000, 1) if ticks > 0 else None,
+                            "path": it.get("Path"),
+                        }
+                    )
+            emby_summary["ready_to_play"] = (
+                emby_summary["movies"] + emby_summary["series"] + emby_summary["episodes"]
+            ) > 0
+        except Exception as exc:
+            stage_errors["emby"] = str(exc)
+
+    stage, diagnosis, suggested_action = _diagnose_pipeline(
+        kw,
+        matched_subs,
+        matched_offline,
+        matched_pending,
+        succeeded_hist,
+        failed_hist,
+        local_strm,
+        emby_summary,
+    )
+    return {
+        "keyword": kw,
+        "current_stage": stage,
+        "diagnosis": diagnosis,
+        "suggested_action": suggested_action,
+        "stages": {
+            "1_mp_subscriptions": matched_subs[:10],
+            "2_offline_115": matched_offline[:10],
+            "3_pending_115": matched_pending[:10],
+            "4_transfer_history": {
+                "succeeded_count": len(succeeded_hist),
+                "failed_count": len(failed_hist),
+                "recent_succeeded": succeeded_hist[:5],
+                "recent_failed": failed_hist[:5],
+            },
+            "5_local_strm": local_strm,
+            "6_emby": emby_summary,
+        },
+        "errors": stage_errors,
+    }
+
+
+async def _notify_new_transfer_failures() -> int:
+    """Check latest MoviePilot transfer history and alert Telegram once per new failure."""
+    if not (MP_API_TOKEN and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return 0
+    try:
+        recent = await mp_client.search_transfer_history(title="", count=20)
+    except Exception as exc:
+        logger.debug("Transfer failure check failed: %s", exc)
+        return 0
+    state: Dict[str, Any] = _load_json(ALERT_STATE_FILE, {"seen_failed_ids": []})
+    seen_ids = set(str(x) for x in (state.get("seen_failed_ids") or []))
+    new_failures: List[Dict[str, Any]] = []
+    for item in recent:
+        if item.get("status"):
+            continue
+        fid = str(item.get("id") or f"{item.get('date')}:{item.get('src')}")
+        if fid in seen_ids:
+            continue
+        seen_ids.add(fid)
+        new_failures.append(item)
+
+    if new_failures:
+        lines = []
+        for f in new_failures[:6]:
+            src_name = Path(str(f.get("src") or "")).name or str(f.get("title") or "未知文件")
+            reason = str(f.get("errmsg") or "识别失败，仍停留在 /待整理")
+            lines.append(f"• {src_name}（{reason}）")
+        more = f"\n…另有 {len(new_failures) - 6} 条" if len(new_failures) > 6 else ""
+        await send_telegram_alert(
+            f"⚠️ MoviePilot 整理失败提醒（{len(new_failures)} 条）：\n" + "\n".join(lines) + more
+        )
+        state["seen_failed_ids"] = list(seen_ids)[-200:]
+        _save_json(ALERT_STATE_FILE, state)
+    return len(new_failures)
+
+
 async def _mikan_poller_loop() -> None:
     await asyncio.sleep(20)
     while True:
@@ -1333,6 +1747,7 @@ async def _pending_organize_loop() -> None:
             res = await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
             if res.get("triggered"):
                 logger.info("Auto-triggered /待整理 organize: pending=%s", res.get("pending_items"))
+            await _notify_new_transfer_failures()
         except Exception as exc:
             logger.exception("Pending organize loop error: %s", exc)
         await asyncio.sleep(ORGANIZE_POLL_MINUTES * 60)
@@ -1525,6 +1940,17 @@ TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "check_media_pipeline",
+        "description": "一键追踪某部影视/动漫从「订阅 → 115离线 → 115:/待整理 → MoviePilot整理记录(含失败原因) → 本地.strm → Emby入库」的全链路当前进度，直接定位卡在哪一步以及该如何处理。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "片名或关键词，例如：名侦探柯南、星际穿越、青之芦苇"},
+            },
+            "required": ["keyword"],
+        },
+    },
 ]
 
 
@@ -1689,6 +2115,10 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
         raise ValueError(f"不支持的 action: {action}")
 
+    if name == "check_media_pipeline":
+        keyword = str(args.get("keyword") or "").strip()
+        return await check_media_pipeline(keyword)
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -1723,12 +2153,14 @@ async def health() -> Dict[str, Any]:
     mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
     return {
         "status": "ok",
-        "version": "1.4.0",
+        "version": APP_VERSION,
         "pansou_configured": bool(PANSOU_USERNAME and PANSOU_PASSWORD),
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "quark_cookie_configured": bool(_read_quark_cookie()),
         "emby_refresh_configured": bool(EMBY_API_KEY),
+        "telegram_alert_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
+        "quark_min_mb": QUARK_STRM_MIN_BYTES // (1024 * 1024),
         "mikan_subscriptions": len(subs),
         "mp_sub_last_run": mp_state.get("last_run"),
     }
@@ -1764,7 +2196,7 @@ async def mcp_endpoint(
             "result": {
                 "protocolVersion": client_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "media-mcp", "version": "1.4.0"},
+                "serverInfo": {"name": "media-mcp", "version": APP_VERSION},
             },
         }
 
