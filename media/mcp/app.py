@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import hashlib
+import html as html_lib
 import json
 import logging
 import os
@@ -32,11 +33,15 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
 PANSOU_PASSWORD = os.environ.get("PANSOU_PASSWORD", "")
+
+JYHUI_URL = os.environ.get("JYHUI_URL", "https://www.jyhui.net").rstrip("/")
+JYHUI_USERNAME = os.environ.get("JYHUI_USERNAME", "").strip()
+JYHUI_PASSWORD = os.environ.get("JYHUI_PASSWORD", "").strip()
 
 MP_URL = os.environ.get("MP_INTERNAL_URL", "http://moviepilot:3000").rstrip("/")
 MP_API_TOKEN = os.environ.get("MP_API_TOKEN", "")
@@ -819,6 +824,218 @@ async def search_public_bt_sources(
         "results": merged[: max(1, min(limit, 20))],
         "errors": errors,
     }
+
+
+class JyhuiClient:
+    """Client for jyhui.net (极影会) with WordPress AJAX login, session persistence, caching, and polite rate limiting."""
+
+    CARD_RE = re.compile(
+        r'<div\s+class="movie-card">\s*<a\s+href="(https?://[^"]+)"[^>]*>.*?'
+        r'(?:<div\s+class="movie-rating">([^<]*)</div>)?.*?'
+        r'<h3\s+class="movie-title">([^<]+)</h3>',
+        re.S,
+    )
+    MAGNET_ITEM_RE = re.compile(
+        r'<li\s+class="magnet-item">(.*?)</li>',
+        re.S,
+    )
+    MAGNET_TYPE_RE = re.compile(r'<span\s+class="magnet-type">([^<]*)</span>', re.S)
+    MAGNET_LINK_RE = re.compile(
+        r'<a\s+href="(magnet:\?[^"]+)"[^>]*class="magnet-title"[^>]*>(.*?)</a>',
+        re.S,
+    )
+    MAGNET_SIZE_RE = re.compile(r'<span\s+class="magnet-size">([^<]*)</span>', re.S)
+    DETAIL_YEAR_RE = re.compile(r'年份.*?(\b(?:19|20)\d{2}\b)', re.S)
+
+    def __init__(self) -> None:
+        self._cookies: Dict[str, str] = {}
+        self._login_ts: float = 0.0
+        self._last_req_ts: float = 0.0
+        self._lock = asyncio.Lock()
+        self._cache: Dict[str, Tuple[float, Any]] = {}
+
+    @classmethod
+    def parse_search_html(cls, html_text: str, keyword: str = "") -> List[Dict[str, Any]]:
+        cards: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for m in cls.CARD_RE.finditer(html_text or ""):
+            url = html_lib.unescape(m.group(1)).strip()
+            rating_raw = html_lib.unescape(m.group(2) or "").strip()
+            title = html_lib.unescape(m.group(3) or "").strip()
+            if not url or url in seen or not title:
+                continue
+            seen.add(url)
+            try:
+                rating = float(rating_raw)
+            except ValueError:
+                rating = 0.0
+            cards.append({"title": title, "url": url, "rating": rating})
+
+        if keyword.strip():
+            norm_kw = _norm_text(keyword)
+
+            def _rank(c: Dict[str, Any]) -> Tuple[int, int, float]:
+                nt = _norm_text(c["title"])
+                exact = 2 if (norm_kw and nt == norm_kw) else (1 if (norm_kw and norm_kw in nt) else 0)
+                return (exact, -abs(len(nt) - len(norm_kw)), float(c.get("rating") or 0.0))
+
+            cards.sort(key=_rank, reverse=True)
+        return cards
+
+    @classmethod
+    def parse_detail_html(cls, html_text: str, page_url: str = "", card_title: str = "") -> Dict[str, Any]:
+        year = ""
+        ym = cls.DETAIL_YEAR_RE.search(html_text[:25000] if html_text else "")
+        if ym:
+            year = ym.group(1)
+        items: List[Dict[str, Any]] = []
+        seen_hashes: set[str] = set()
+        for m in cls.MAGNET_ITEM_RE.finditer(html_text or ""):
+            block = m.group(1)
+            lm = cls.MAGNET_LINK_RE.search(block)
+            if not lm:
+                continue
+            magnet = html_lib.unescape(lm.group(1)).strip()
+            title = re.sub(r"<[^>]+>", "", html_lib.unescape(lm.group(2))).strip()
+            hm = HEX40_RE.search(magnet)
+            hkey = hm.group(1).lower() if hm else magnet
+            if hkey in seen_hashes:
+                continue
+            seen_hashes.add(hkey)
+            tm = cls.MAGNET_TYPE_RE.search(block)
+            sm = cls.MAGNET_SIZE_RE.search(block)
+            tag = html_lib.unescape(tm.group(1)).strip() if tm else ""
+            size = html_lib.unescape(sm.group(1)).strip() if sm else ""
+
+            upper = f"{tag} {title}".upper()
+            score = 0
+            if "4K" in upper or "2160P" in upper:
+                score += 45
+            elif "1080P" in upper:
+                score += 25
+            if any(k in upper for k in ("WEB-DL", "WEBDL", "REMUX", "BLURAY", "BDRIP", "HQ", "高码")):
+                score += 15
+            if any(k in title for k in ("中字", "简繁", "国语", "特效", "双语", "官中")):
+                score += 15
+            if any(k in title for k in ("全集", "全", "合集")):
+                score += 10
+            if re.search(r"(?<![A-Z])DV(?![A-Z])", upper) and "HDR" not in upper:
+                score -= 18
+
+            items.append(
+                {
+                    "cloud_type": "jyhui",
+                    "source": "jyhui",
+                    "card_title": card_title,
+                    "year": year,
+                    "tag": tag,
+                    "title": title,
+                    "size": size,
+                    "url": magnet,
+                    "magnet": magnet,
+                    "page": page_url,
+                    "score": score,
+                    "action_hint": "submit_115_offline（极影会高码纯净磁力，直接115离线秒离）",
+                }
+            )
+        items.sort(key=lambda x: int(x.get("score") or 0), reverse=True)
+        return {"title": card_title, "year": year, "url": page_url, "magnets": items}
+
+    async def _polite_wait(self) -> None:
+        gap = time.time() - self._last_req_ts
+        if gap < 1.0:
+            await asyncio.sleep(1.0 - gap)
+        self._last_req_ts = time.time()
+
+    async def _login(self, client: httpx.AsyncClient) -> None:
+        if not (JYHUI_USERNAME and JYHUI_PASSWORD):
+            raise RuntimeError("未配置 JYHUI_USERNAME / JYHUI_PASSWORD")
+        await self._polite_wait()
+        resp = await client.post(
+            f"{JYHUI_URL}/wp-admin/admin-ajax.php",
+            data={"username": JYHUI_USERNAME, "password": JYHUI_PASSWORD, "action": "ajax_login_action"},
+            headers={**BROWSER_HEADERS, "Referer": f"{JYHUI_URL}/login-gate/", "X-Requested-With": "XMLHttpRequest"},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if not body.get("success"):
+            raise RuntimeError(f"极影会登录失败：{body.get('data') or body}")
+        self._cookies = dict(client.cookies)
+        self._login_ts = time.time()
+
+    async def _get_html(self, client: httpx.AsyncClient, url: str) -> str:
+        if not self._cookies or (time.time() - self._login_ts) > 6 * 3600:
+            await self._login(client)
+        else:
+            client.cookies.update(self._cookies)
+        await self._polite_wait()
+        resp = await client.get(url, headers={**BROWSER_HEADERS, "Referer": f"{JYHUI_URL}/"}, follow_redirects=True)
+        if "login-gate" in str(resp.url):
+            await self._login(client)
+            await self._polite_wait()
+            resp = await client.get(url, headers={**BROWSER_HEADERS, "Referer": f"{JYHUI_URL}/"}, follow_redirects=True)
+        resp.raise_for_status()
+        if "login-gate" in str(resp.url):
+            raise RuntimeError("极影会登录态失效，请检查账号密码")
+        return resp.text
+
+    async def search(
+        self, keyword: str, quality: str = "", year: str = "", max_pages: int = 2, limit: int = 10
+    ) -> Dict[str, Any]:
+        kw = keyword.strip()
+        if not kw:
+            raise ValueError("keyword 不能为空")
+        cache_key = f"{kw}|{quality.lower()}|{year}|{max_pages}"
+        now = time.time()
+        cached = self._cache.get(cache_key)
+        if cached and now < cached[0]:
+            out = dict(cached[1])
+            out["results"] = out["results"][: max(1, min(limit, 20))]
+            return out
+
+        async with self._lock:
+            now = time.time()
+            cached = self._cache.get(cache_key)
+            if cached and now < cached[0]:
+                out = dict(cached[1])
+                out["results"] = out["results"][: max(1, min(limit, 20))]
+                return out
+
+            async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=6.0)) as client:
+                search_html = await self._get_html(client, f"{JYHUI_URL}/?s={quote(kw)}")
+                cards = self.parse_search_html(search_html, keyword=kw)
+                all_magnets: List[Dict[str, Any]] = []
+                matched_pages: List[Dict[str, Any]] = []
+                q_flt = (quality or "").strip().lower()
+                y_flt = str(year or "").strip()
+
+                for card in cards[: max(1, min(max_pages, 4))]:
+                    detail_html = await self._get_html(client, card["url"])
+                    parsed = self.parse_detail_html(detail_html, page_url=card["url"], card_title=card["title"])
+                    if y_flt.isdigit() and parsed["year"] and abs(int(parsed["year"]) - int(y_flt)) > 1:
+                        continue
+                    matched_pages.append(
+                        {"title": parsed["title"], "year": parsed["year"], "rating": card["rating"], "url": card["url"]}
+                    )
+                    for m in parsed["magnets"]:
+                        upper = f"{m['tag']} {m['title']}".upper()
+                        if q_flt == "4k" and ("4K" not in upper and "2160P" not in upper):
+                            continue
+                        if q_flt == "1080p" and not any(k in upper for k in ("1080P", "4K", "2160P")):
+                            continue
+                        all_magnets.append(m)
+
+            all_magnets.sort(key=lambda x: int(x.get("score") or 0), reverse=True)
+            result = {
+                "keyword": kw,
+                "matched_pages": matched_pages,
+                "total_magnets": len(all_magnets),
+                "results": all_magnets[: max(1, min(limit, 20))],
+            }
+            if len(self._cache) >= 64:
+                self._cache.clear()
+            self._cache[cache_key] = (time.time() + 600, {**result, "results": all_magnets[:20]})
+            return result
 
 
 class PanSouClient:
@@ -1864,6 +2081,7 @@ class OpenListClient:
 
 
 pansou_client = PanSouClient()
+jyhui_client = JyhuiClient()
 mp_client = MoviePilotClient()
 emby_client = EmbyClient()
 danmu_bridge = DanmuBridgeClient()
@@ -2024,16 +2242,32 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "deferred_rate_limit"})
                 continue
 
+            # Tier 0: 极影会 (jyhui.net) PT-grade magnets -> Tier 1: 115 share -> Tier 2: magnet/ed2k -> Tier 3: Quark SVIP
+            candidates: List[Dict[str, Any]] = []
+            if JYHUI_USERNAME and JYHUI_PASSWORD and MP_USERNAME and MP_PASSWORD:
+                try:
+                    jy_res = await jyhui_client.search(name, year=year, max_pages=1, limit=5)
+                    for cand in jy_res.get("results") or []:
+                        key = _item_key("magnet", cand["url"])
+                        if key in tried_set:
+                            continue
+                        if matches_subscription_candidate(
+                            cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
+                        ):
+                            candidates.append(cand)
+                except Exception as exc:
+                    logger.debug("Jyhui sub search skipped for %s: %s", name, exc)
+
             query = f"{name} {year}".strip() if (mtype == "电影" and year) else name
             search_types = ["115", "magnet", "ed2k", "quark"] if quark_enabled else ["115", "magnet", "ed2k"]
             try:
                 grouped = await pansou_client.search_types(query, cloud_types=search_types, limit_per_type=8)
             except Exception as exc:
-                details.append({"id": sub_id, "name": name, "status": "search_error", "error": str(exc)})
-                continue
+                if not candidates:
+                    details.append({"id": sub_id, "name": name, "status": "search_error", "error": str(exc)})
+                    continue
+                grouped = {}
 
-            # Tier 1: 115 share -> Tier 2: magnet/ed2k -> Tier 3: Quark SVIP
-            candidates: List[Dict[str, Any]] = []
             for ctype in search_types:
                 for cand in grouped.get(ctype) or []:
                     key = _item_key(ctype, cand["url"])
@@ -2045,10 +2279,10 @@ async def poll_mp_subscriptions_once(
                         candidates.append(cand)
 
             if mtype == "电视剧" and len(candidates) > 1:
-                tier_order = {"115": 0, "magnet": 1, "ed2k": 1, "quark": 2}
+                tier_order = {"jyhui": 0, "115": 1, "magnet": 2, "ed2k": 2, "quark": 3}
                 candidates.sort(
                     key=lambda c: (
-                        tier_order.get(c["cloud_type"], 3),
+                        tier_order.get(c["cloud_type"], 4),
                         0 if any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS) else 1,
                         -int(c.get("score") or 0),
                     )
@@ -2076,7 +2310,7 @@ async def poll_mp_subscriptions_once(
             last_err = ""
             for cand in candidates[:3]:
                 ctype = cand["cloud_type"]
-                key = _item_key(ctype, cand["url"])
+                key = _item_key("magnet" if ctype == "jyhui" else ctype, cand["url"])
                 tried_set.add(key)
                 try:
                     if ctype == "115":
@@ -2090,7 +2324,7 @@ async def poll_mp_subscriptions_once(
                             details.append({"id": sub_id, "name": name, "status": "transferred_115", "title": cand["title"]})
                             break
                         last_err = str(res.get("msg") or res)
-                    elif ctype in ("magnet", "ed2k"):
+                    elif ctype in ("jyhui", "magnet", "ed2k"):
                         if not (MP_USERNAME and MP_PASSWORD):
                             last_err = "未配置 MP_USERNAME/MP_PASSWORD，跳过离线"
                             continue
@@ -2541,6 +2775,20 @@ app = FastAPI(title="media-mcp", lifespan=lifespan)
 
 TOOLS: List[Dict[str, Any]] = [
     {
+        "name": "search_jyhui",
+        "description": "【最高质量首选】在极影会 (jyhui.net) 搜索纯净 PT 级 4K/1080P 电影与剧集磁力（含精确文件大小、画质标签、字幕组名称，无压缩包、无火星文），返回磁力后可直接调用 submit_115_offline 秒离入库 Emby。搜热门电影/高分剧集时建议优先查此源，查不到再查 search_pansou_all 或 search_public_bt。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "片名关键词，如：星际穿越、欢迎来龙餐馆、沙丘"},
+                "quality": {"type": "string", "enum": ["", "4k", "1080p"], "description": "可选：画质过滤（4k 或 1080p）", "default": ""},
+                "year": {"type": "string", "description": "可选：4 位年份过滤（如 2026）", "default": ""},
+                "limit": {"type": "integer", "description": "返回条数（1-20，默认 8）", "default": 8},
+            },
+            "required": ["keyword"],
+        },
+    },
+    {
         "name": "search_pansou_all",
         "description": "在自建 PanSou (sou.thpvip.com) 进行全源强筛选搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动校验片名相关性、屏蔽小说/漫画/PDF/枪版/预告并对大合集与压缩包降权，支持按画质(4k/1080p)、年份、只要全集、排除压缩包精准过滤。",
         "inputSchema": {
@@ -2737,6 +2985,17 @@ TOOLS: List[Dict[str, Any]] = [
 
 
 async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
+    if name == "search_jyhui":
+        keyword = str(args.get("keyword") or "").strip()
+        if not keyword:
+            raise ValueError("keyword 不能为空")
+        return await jyhui_client.search(
+            keyword,
+            quality=str(args.get("quality") or ""),
+            year=str(args.get("year") or ""),
+            limit=int(args.get("limit") or 8),
+        )
+
     if name == "search_pansou_all":
         keyword = str(args.get("keyword") or "").strip()
         if not keyword:
@@ -3017,6 +3276,7 @@ async def health() -> Dict[str, Any]:
         "status": "ok",
         "version": APP_VERSION,
         "pansou_configured": bool(PANSOU_USERNAME and PANSOU_PASSWORD),
+        "jyhui_configured": bool(JYHUI_USERNAME and JYHUI_PASSWORD),
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "quark_cookie_configured": bool(_read_quark_cookie()),

@@ -169,6 +169,48 @@ def test_strict_pansou_filters_and_public_bt_rss():
     assert parsed[0]["magnet"].startswith("magnet:?xt=urn:btih:abcdef0123456789")
 
 
+def test_jyhui_html_parsers():
+    search_html = '''
+    <div id="movie-grid" class="movie-grid">
+      <div class="movie-card">
+        <a href="https://www.jyhui.net/movie/8294">
+          <div class="movie-poster"><div class="movie-rating">7.9</div></div>
+          <h3 class="movie-title">《星际穿越》中的科学</h3>
+        </a>
+      </div>
+      <div class="movie-card">
+        <a href="https://www.jyhui.net/movie/808462">
+          <div class="movie-poster"><div class="movie-rating">9.4</div></div>
+          <h3 class="movie-title">星际穿越</h3>
+        </a>
+      </div>
+    </div>'''
+    cards = mod.JyhuiClient.parse_search_html(search_html, keyword="星际穿越")
+    assert len(cards) == 2
+    assert cards[0]["title"] == "星际穿越"
+    assert cards[0]["url"].endswith("/movie/808462")
+
+    detail_html = '''
+    <div>年份 | 2026</div>
+    <ul class="magnet-list">
+      <li class="magnet-item">
+        <span class="magnet-type">WEB-4K</span>
+        <a href="magnet:?xt=urn:btih:10abe64664a043d39800a17b00bfc251f744b1b7" class="magnet-title">欢迎来龙餐馆[高码版][国语音轨/简繁英字幕].2026.2160p.HQ.WEB-DL.H265.HDR.60fps-DreamHD</a>
+        <span class="magnet-size">27.54 GB</span>
+      </li>
+      <li class="magnet-item">
+        <span class="magnet-type">WEB-4K</span>
+        <a href="magnet:?xt=urn:btih:20abe64664a043d39800a17b00bfc251f744b1b8" class="magnet-title">欢迎来龙餐馆[杜比视界].2026.2160p.WEB-DL.H265.DV-DreamHD</a>
+        <span class="magnet-size">28.8 GB</span>
+      </li>
+    </ul>'''
+    detail = mod.JyhuiClient.parse_detail_html(detail_html, "https://www.jyhui.net/movie/827176", "欢迎来龙餐馆")
+    assert detail["year"] == "2026"
+    assert len(detail["magnets"]) == 2
+    assert detail["magnets"][0]["size"] == "27.54 GB"  # HDR ranked above pure DV
+    assert detail["magnets"][0]["cloud_type"] == "jyhui"
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -179,4 +221,5 @@ if __name__ == "__main__":
     test_ddp_comments_to_bili_xml()
     test_normalize_quark_strm_rel_parts()
     test_strict_pansou_filters_and_public_bt_rss()
+    test_jyhui_html_parsers()
     print("ALL_MCP_TESTS_OK")

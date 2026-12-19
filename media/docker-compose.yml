@@ -93,6 +93,9 @@ services:
       PANSOU_URL: ${PANSOU_URL:-https://sou.thpvip.com}
       PANSOU_USERNAME: ${PANSOU_USERNAME:-}
       PANSOU_PASSWORD: ${PANSOU_PASSWORD:-}
+      JYHUI_URL: ${JYHUI_URL:-https://www.jyhui.net}
+      JYHUI_USERNAME: ${JYHUI_USERNAME:-}
+      JYHUI_PASSWORD: ${JYHUI_PASSWORD:-}
       MP_INTERNAL_URL: http://moviepilot:3000
       MP_API_TOKEN: ${MP_API_TOKEN:-}
       MP_USERNAME: ${MP_USERNAME:-}
