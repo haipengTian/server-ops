@@ -39,6 +39,7 @@ MP_USERNAME = os.environ.get("MP_USERNAME", "")
 MP_PASSWORD = os.environ.get("MP_PASSWORD", "")
 
 OPENLIST_URL = os.environ.get("OPENLIST_INTERNAL_URL", "http://openlist:5244").rstrip("/")
+OPENLIST_PUBLIC_URL = os.environ.get("OPENLIST_PUBLIC_URL", "").strip().rstrip("/")
 OPENLIST_QUARK_MOUNT = "/" + os.environ.get("OPENLIST_QUARK_MOUNT", "/quark").strip("/")
 OPENLIST_USERNAME = os.environ.get("OPENLIST_USERNAME", "")
 OPENLIST_PASSWORD = os.environ.get("OPENLIST_PASSWORD", "")
@@ -272,13 +273,14 @@ def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
 
 
 def build_openlist_strm_url(openlist_file_path: str, sign: str = "") -> str:
-    """Build container-internal media-mcp fast-probe guard URL that 302-redirects to OpenList."""
-    clean = openlist_file_path.lstrip("/")
+    """Build public HTTPS OpenList direct 302 URL (works with gpYule/Infuse/VidHub/Emby Web)."""
+    clean = "/" + openlist_file_path.lstrip("/")
     encoded = quote(clean, safe="/")
-    base = f"http://media-mcp:8080/quark-302/{encoded}"
+    base_url = OPENLIST_PUBLIC_URL or OPENLIST_URL
+    url = f"{base_url}/d{encoded}"
     if sign:
-        return f"{base}?sign={quote(sign, safe=':')}"
-    return base
+        return f"{url}?sign={quote(sign, safe=':')}"
+    return url
 
 
 def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional[int]:
@@ -957,9 +959,14 @@ class OpenListClient:
                         created += 1
 
                 # Prune removed Quark-owned .strm files inside this scanned category (never touch 115 .strm!)
-                quark_prefixes = (
-                    f"{OPENLIST_URL}/d{OPENLIST_QUARK_MOUNT}/",
-                    f"http://media-mcp:8080/quark-302/{OPENLIST_QUARK_MOUNT.lstrip('/')}/",
+                quark_prefixes = tuple(
+                    p
+                    for p in (
+                        f"{OPENLIST_URL}/d{OPENLIST_QUARK_MOUNT}/",
+                        f"{OPENLIST_PUBLIC_URL}/d{OPENLIST_QUARK_MOUNT}/" if OPENLIST_PUBLIC_URL else "",
+                        f"http://media-mcp:8080/quark-302/{OPENLIST_QUARK_MOUNT.lstrip('/')}/",
+                    )
+                    if p
                 )
                 for existing in local_cat_root.rglob("*.strm"):
                     if existing in active_strms:

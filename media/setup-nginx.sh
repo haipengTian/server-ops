@@ -46,6 +46,11 @@ if [[ $target == all || $target == emby ]]; then
     --domain "$EMBY_DOMAIN" \
     --upstream "http://127.0.0.1:$emby_port" \
     --email "$CERTBOT_EMAIL"
+  emby_conf="/etc/nginx/conf.d/$EMBY_DOMAIN.conf"
+  if [[ -f $emby_conf ]] && ! grep -q 'Referrer-Policy' "$emby_conf"; then
+    sed -i '/client_max_body_size/a\    add_header Referrer-Policy "no-referrer" always;' "$emby_conf"
+    nginx -t && systemctl reload nginx
+  fi
 fi
 
 if [[ $target == list ]]; then
@@ -54,6 +59,11 @@ if [[ $target == list ]]; then
     --domain "$OPENLIST_DOMAIN" \
     --upstream "http://127.0.0.1:$OPENLIST_HOST_PORT" \
     --email "$CERTBOT_EMAIL"
+  list_conf="/etc/nginx/conf.d/$OPENLIST_DOMAIN.conf"
+  if [[ -f $list_conf ]] && ! grep -q 'lavf|ffmpeg|ffprobe' "$list_conf"; then
+    sed -i '/location \/ {/a\        if ($http_user_agent ~* "(lavf|ffmpeg|ffprobe)") { return 403; }' "$list_conf"
+    nginx -t && systemctl reload nginx
+  fi
 fi
 
 printf '\nHTTPS 入口配置完成：\n'
