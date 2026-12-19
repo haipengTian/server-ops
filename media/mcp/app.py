@@ -269,10 +269,12 @@ def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
     return "国产剧"
 
 
-def build_openlist_strm_url(openlist_file_path: str) -> str:
+def build_openlist_strm_url(openlist_file_path: str, sign: str = "") -> str:
     """Build container-internal OpenList direct 302 URL for a file path like /quark/媒体库/华语电影/foo.mkv."""
     clean = "/" + openlist_file_path.lstrip("/")
     encoded = quote(clean, safe="/")
+    if sign:
+        return f"{OPENLIST_URL}/d{encoded}?sign={quote(sign, safe=':')}"
     return f"{OPENLIST_URL}/d{encoded}"
 
 
@@ -874,7 +876,7 @@ class OpenListClient:
         return (body.get("data") or {}).get("content") or []
 
     async def _walk_videos(
-        self, client: httpx.AsyncClient, ol_path: str, rel_parts: List[str], depth: int, out: List[Tuple[str, List[str], int]]
+        self, client: httpx.AsyncClient, ol_path: str, rel_parts: List[str], depth: int, out: List[Tuple[str, List[str], int, str]]
     ) -> None:
         if depth > 6:
             return
@@ -889,8 +891,9 @@ class OpenListClient:
             else:
                 ext = Path(name).suffix.lower()
                 size = int(item.get("size") or 0)
+                sign = str(item.get("sign") or "").strip()
                 if ext in VIDEO_EXTS and (size == 0 or size >= QUARK_STRM_MIN_BYTES):
-                    out.append((child_ol, rel_parts + [name], size))
+                    out.append((child_ol, rel_parts + [name], size, sign))
 
     async def sync_quark_strm(self, only_category: str = "") -> Dict[str, Any]:
         """Scan OpenList /quark/媒体库/<category> and write .strm files into /media/... for Emby."""
@@ -922,18 +925,18 @@ class OpenListClient:
                 local_cat_root.mkdir(parents=True, exist_ok=True)
                 scanned_categories.append(cat_name)
 
-                videos: List[Tuple[str, List[str], int]] = []
+                videos: List[Tuple[str, List[str], int, str]] = []
                 try:
                     await self._walk_videos(client, f"{quark_root}/{cat_name}", [], 0, videos)
                 except Exception as exc:
                     errors.append(f"{cat_name}: {exc}")
                     continue
 
-                for ol_file_path, rel_parts, _size in videos:
+                for ol_file_path, rel_parts, _size, sign in videos:
                     strm_rel = Path(*rel_parts).with_suffix(".strm")
                     strm_path = local_cat_root / strm_rel
                     strm_path.parent.mkdir(parents=True, exist_ok=True)
-                    url = build_openlist_strm_url(ol_file_path)
+                    url = build_openlist_strm_url(ol_file_path, sign=sign)
                     active_strms.add(strm_path)
                     if strm_path.exists():
                         try:
