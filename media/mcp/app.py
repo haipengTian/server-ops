@@ -33,7 +33,7 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -66,7 +66,9 @@ QUARK_STRM_POLL_MINUTES = max(5, int(os.environ.get("QUARK_STRM_POLL_MINUTES", "
 DEFAULT_SAVE_PATH = os.environ.get("DEFAULT_SAVE_PATH", "/待整理")
 MIKAN_BASE_URLS = [
     u.strip().rstrip("/")
-    for u in os.environ.get("MIKAN_BASE_URLS", "https://mikanani.me,https://mikanime.tv").split(",")
+    for u in os.environ.get(
+        "MIKAN_BASE_URLS", "https://mikanani.me,https://mikanime.tv,https://mikan.tangbai.cc"
+    ).split(",")
     if u.strip()
 ]
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
@@ -1114,6 +1116,20 @@ class PanSouClient:
             return out
 
 
+def format_115_offline_status(status: Any) -> str:
+    """Translate 115 offline numeric status into clear Chinese text."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return str(status or "未知")
+    return {
+        2: "已完成",
+        1: "下载中",
+        0: "排队中",
+        -1: "离线失败（死种或版权拦截）",
+    }.get(code, f"未知({code})")
+
+
 class MoviePilotClient:
     def __init__(self) -> None:
         self._bearer: str = ""
@@ -1196,9 +1212,16 @@ class MoviePilotClient:
         )
 
     async def list_offline_tasks(self, limit: int = 10) -> Dict[str, Any]:
-        return await self._bearer_request(
+        res = await self._bearer_request(
             "POST", "/api/v1/plugin/P115StrmHelper/offline_tasks", json_body={"page": 1, "limit": limit}
         )
+        data = res.get("data")
+        tasks = data.get("tasks") if isinstance(data, dict) else data
+        if isinstance(tasks, list):
+            for t in tasks:
+                if isinstance(t, dict) and "status" in t:
+                    t["status_text"] = format_115_offline_status(t.get("status"))
+        return res
 
     async def list_115_dir(self, path: str = DEFAULT_SAVE_PATH) -> List[Dict[str, Any]]:
         if not MP_API_TOKEN:
@@ -2197,15 +2220,14 @@ async def poll_mp_subscriptions_once(
     dry_run: bool = False,
     max_actions: int = MP_SUB_MAX_PER_CYCLE,
 ) -> Dict[str, Any]:
-    """3-tier auto-fulfillment for MoviePilot subscriptions: 115 share -> magnet/ed2k -> Quark SVIP."""
+    """Pure-source auto-fulfillment for MoviePilot subscriptions (no PanSou): Jyhui + Mikanani + DMHY/Nyaa -> 115 offline."""
     async with mp_sub_poll_lock:
-        if not (PANSOU_USERNAME and PANSOU_PASSWORD and MP_API_TOKEN):
-            return {"checked": 0, "fulfilled": 0, "skipped": "缺少 PanSou 或 MoviePilot 凭据", "details": []}
+        if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
+            return {"checked": 0, "fulfilled": 0, "skipped": "缺少 MoviePilot 凭据（MP_API_TOKEN/MP_USERNAME/MP_PASSWORD）", "details": []}
 
         state: Dict[str, Any] = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
         sub_records: Dict[str, Any] = state.setdefault("subs", {})
-        quark_enabled = bool(_read_quark_cookie())
-        quark_saved_any = False
+        jyhui_enabled = bool(JYHUI_USERNAME and JYHUI_PASSWORD)
 
         mp_subs = await mp_client.list_subscribes()
         details: List[Dict[str, Any]] = []
@@ -2228,6 +2250,10 @@ async def poll_mp_subscriptions_once(
             mp_state = str(sub.get("state") or "")
             total_ep = int(sub.get("total_episode") or 0)
             lack_ep = sub.get("lack_episode")
+            desc = str(sub.get("description") or "")
+            is_anime = mtype == "电视剧" and any(
+                k in (name + " " + desc) for k in ("动漫", "动画", "番", "新番", "国漫", "日番", "剧场")
+            )
 
             if not name or mtype == "音乐" or mp_state.upper() == "S":
                 continue
@@ -2249,11 +2275,12 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "deferred_rate_limit"})
                 continue
 
-            # Tier 0: 极影会 (jyhui.net) PT-grade magnets -> Tier 1: 115 share -> Tier 2: magnet/ed2k -> Tier 3: Quark SVIP
+            # Pure sources only (no PanSou): Jyhui (movies/TV) + Mikanani & DMHY/Nyaa (anime/TV) -> 115 offline
             candidates: List[Dict[str, Any]] = []
-            if JYHUI_USERNAME and JYHUI_PASSWORD and MP_USERNAME and MP_PASSWORD:
+
+            if jyhui_enabled:
                 try:
-                    jy_res = await jyhui_client.search(name, year=year, max_pages=1, limit=5)
+                    jy_res = await jyhui_client.search(name, year=year, max_pages=1, limit=6)
                     for cand in jy_res.get("results") or []:
                         key = _item_key("magnet", cand["url"])
                         if key in tried_set:
@@ -2265,32 +2292,58 @@ async def poll_mp_subscriptions_once(
                 except Exception as exc:
                     logger.debug("Jyhui sub search skipped for %s: %s", name, exc)
 
-            query = f"{name} {year}".strip() if (mtype == "电影" and year) else name
-            search_types = ["115", "magnet", "ed2k", "quark"] if quark_enabled else ["115", "magnet", "ed2k"]
-            try:
-                grouped = await pansou_client.search_types(query, cloud_types=search_types, limit_per_type=8)
-            except Exception as exc:
-                if not candidates:
-                    details.append({"id": sub_id, "name": name, "status": "search_error", "error": str(exc)})
-                    continue
-                grouped = {}
+            if is_anime or (mtype == "电视剧" and not candidates):
+                # Check Mikanani RSS (anime)
+                if is_anime:
+                    try:
+                        _, xml_text = await fetch_mikan_rss(f"/RSS/Search?searchstr={quote(name)}")
+                        for ep in parse_mikan_rss(xml_text)[:12]:
+                            key = _item_key("magnet", ep["magnet"])
+                            if key in tried_set or is_non_feature_media(ep["title"]):
+                                continue
+                            cand = {
+                                "cloud_type": "mikan",
+                                "title": ep["title"],
+                                "url": ep["magnet"],
+                                "score": 30 if any(p in ep["title"] for p in PACK_MARKERS) else 15,
+                            }
+                            if matches_subscription_candidate(
+                                cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
+                            ):
+                                candidates.append(cand)
+                    except Exception as exc:
+                        logger.debug("Mikan sub search skipped for %s: %s", name, exc)
 
-            for ctype in search_types:
-                for cand in grouped.get(ctype) or []:
-                    key = _item_key(ctype, cand["url"])
-                    if key in tried_set or cand.get("warning"):
-                        continue
-                    if matches_subscription_candidate(
-                        cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
-                    ):
-                        candidates.append(cand)
+                # Check DMHY / Nyaa public BT RSS
+                try:
+                    bt_res = await search_public_bt_sources(name, source="all", limit=10)
+                    for row in bt_res.get("results") or []:
+                        key = _item_key("magnet", row["magnet"])
+                        if key in tried_set:
+                            continue
+                        cand = {
+                            "cloud_type": row["source"],
+                            "title": row["title"],
+                            "url": row["magnet"],
+                            "score": 25 if any(p in row["title"] for p in PACK_MARKERS) else 10,
+                        }
+                        if matches_subscription_candidate(
+                            cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
+                        ):
+                            candidates.append(cand)
+                except Exception as exc:
+                    logger.debug("Public BT sub search skipped for %s: %s", name, exc)
 
-            if mtype == "电视剧" and len(candidates) > 1:
-                tier_order = {"jyhui": 0, "115": 1, "magnet": 2, "ed2k": 2, "quark": 3}
+            if len(candidates) > 1:
+                tier_order = (
+                    {"mikan": 0, "dmhy": 1, "nyaa": 1, "jyhui": 2}
+                    if is_anime
+                    else {"jyhui": 0, "dmhy": 1, "nyaa": 1, "mikan": 2}
+                )
                 candidates.sort(
                     key=lambda c: (
-                        tier_order.get(c["cloud_type"], 4),
-                        0 if any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS) else 1,
+                        tier_order.get(c["cloud_type"], 3),
+                        0 if (mtype == "电视剧" and any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS)) else 1,
                         -int(c.get("score") or 0),
                     )
                 )
@@ -2317,61 +2370,19 @@ async def poll_mp_subscriptions_once(
             last_err = ""
             for cand in candidates[:3]:
                 ctype = cand["cloud_type"]
-                key = _item_key("magnet" if ctype == "jyhui" else ctype, cand["url"])
+                key = _item_key("magnet", cand["url"])
                 tried_set.add(key)
                 try:
-                    if ctype == "115":
-                        res = await mp_client.transfer_115_share(cand["url"], pan_path=DEFAULT_SAVE_PATH)
-                        if res.get("code", -1) == 0:
-                            rec["fulfilled_at"] = now_ts
-                            rec["last_title"] = cand["title"]
-                            rec["last_type"] = "115"
-                            fulfilled_count += 1
-                            action_done = True
-                            details.append({"id": sub_id, "name": name, "status": "transferred_115", "title": cand["title"]})
-                            break
-                        last_err = str(res.get("msg") or res)
-                    elif ctype in ("jyhui", "magnet", "ed2k"):
-                        if not (MP_USERNAME and MP_PASSWORD):
-                            last_err = "未配置 MP_USERNAME/MP_PASSWORD，跳过离线"
-                            continue
-                        res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
-                        if res.get("code", -1) == 0:
-                            rec["fulfilled_at"] = now_ts
-                            rec["last_title"] = cand["title"]
-                            rec["last_type"] = ctype
-                            fulfilled_count += 1
-                            action_done = True
-                            details.append({"id": sub_id, "name": name, "status": f"offline_{ctype}", "title": cand["title"]})
-                            break
-                        last_err = str(res.get("msg") or res)
-                    elif ctype == "quark" and quark_enabled:
-                        cat = infer_category_from_mp_sub(sub)
-                        res = await quark_client.transfer_share(
-                            cand["url"],
-                            category=cat,
-                            passcode=cand.get("password", ""),
-                            media_type=mtype,
-                            title=name,
-                            year=year,
-                        )
-                        if res.get("saved"):
-                            rec["fulfilled_at"] = now_ts
-                            rec["last_title"] = cand["title"]
-                            rec["last_type"] = "quark"
-                            fulfilled_count += 1
-                            quark_saved_any = True
-                            action_done = True
-                            details.append(
-                                {
-                                    "id": sub_id,
-                                    "name": name,
-                                    "status": "transferred_quark",
-                                    "quark_dir": res.get("quark_dir"),
-                                    "title": cand["title"],
-                                }
-                            )
-                            break
+                    res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
+                    if res.get("code", -1) == 0:
+                        rec["fulfilled_at"] = now_ts
+                        rec["last_title"] = cand["title"]
+                        rec["last_type"] = ctype
+                        fulfilled_count += 1
+                        action_done = True
+                        details.append({"id": sub_id, "name": name, "status": f"offline_{ctype}", "title": cand["title"]})
+                        break
+                    last_err = str(res.get("msg") or res)
                 except Exception as exc:
                     last_err = str(exc)
 
@@ -2381,13 +2392,6 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "all_candidates_failed", "error": last_err})
 
             await asyncio.sleep(2)
-
-        if quark_saved_any:
-            try:
-                async with quark_sync_lock:
-                    await openlist_client.sync_quark_strm()
-            except Exception as exc:
-                logger.warning("Post-subscribe Quark STRM sync failed: %s", exc)
 
         state["last_run"] = now_iso
         state["last_summary"] = details[:30]
@@ -2483,10 +2487,18 @@ def _diagnose_pipeline(
             "后台每 15 分钟自动整理一次；想立刻入库可调用 manage_mp_subscriptions(action='organize_now')。",
         )
     if offline:
+        failed_off = [t for t in offline if str(t.get("status")) == "-1"]
+        active_off = [t for t in offline if str(t.get("status")) in ("0", "1")]
+        if failed_off and not active_off:
+            return (
+                "offline_failed",
+                f"❌ 115 离线下载失败（{len(failed_off)} 条任务返回 status=-1，通常是死种或版权拦截）",
+                "请换极影会/公开 BT 的另一条磁力重新离线，或手动粘贴夸克/115 分享链接转存。",
+            )
         return (
             "offline_downloading",
             f"⏳ 正在 115 离线下载中（匹配 {len(offline)} 条任务）",
-            "等待离线完成后会自动进入 115:/待整理 并整理入库；若长期 0% 可换源或用夸克分享。",
+            "等待离线完成后会自动进入 115:/待整理 并整理入库；可在 MoviePilot「115网盘STRM助手 → 离线下载」查看实时进度。",
         )
     if subs:
         return (
@@ -2551,6 +2563,7 @@ async def check_media_pipeline(keyword: str) -> Dict[str, Any]:
                             {
                                 "name": tname,
                                 "status": t.get("status"),
+                                "status_text": format_115_offline_status(t.get("status")),
                                 "percent": t.get("percentDone") or t.get("percent"),
                             }
                         )
@@ -2797,11 +2810,11 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_pansou_all",
-        "description": "在自建 PanSou (sou.thpvip.com) 进行全源强筛选搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动校验片名相关性、屏蔽小说/漫画/PDF/枪版/预告并对大合集与压缩包降权，支持按画质(4k/1080p)、年份、只要全集、排除压缩包精准过滤。",
+        "description": "【仅限学习资料或用户主动指定搜网盘/PanSou时使用】常规电影/剧集/动漫请优先使用 search_jyhui、search_mikan_anime、search_public_bt，不要主动用 PanSou 搜常规影视。用于在自建 PanSou 搜学习资料或冷门 115/夸克网盘分享。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "片名或关键词"},
+                "keyword": {"type": "string", "description": "关键词"},
                 "cloud_types": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2818,7 +2831,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_pansou_115",
-        "description": "在自建 PanSou 优先搜索 115 网盘分享链接；若 115 结果较少且 include_magnet=true，会自动补充 magnet/ed2k 磁力。",
+        "description": "【仅限学习资料或用户明确指定查 PanSou 115 分享时使用】常规电影/剧集/动漫不要主动调用此工具，改用 search_jyhui / search_mikan_anime / search_public_bt。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2949,7 +2962,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mp_subscriptions",
-        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台每小时按 115分享 -> 磁力离线 -> 夸克SVIP 三级兜底自动拉片入库 Emby，并每 15 分钟自动整理 /待整理。",
+        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台每小时只从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa，不再走 PanSou 泛搜）自动拉取磁力到 115 离线入库 Emby，并每 15 分钟自动整理 /待整理。",
         "inputSchema": {
             "type": "object",
             "properties": {

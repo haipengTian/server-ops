@@ -209,6 +209,12 @@ def test_jyhui_html_parsers():
     assert len(detail["magnets"]) == 2
     assert detail["magnets"][0]["size"] == "27.54 GB"  # HDR ranked above pure DV
     assert detail["magnets"][0]["cloud_type"] == "jyhui"
+    assert mod.format_115_offline_status(-1).startswith("离线失败")
+    assert mod.format_115_offline_status(2) == "已完成"
+    stage_fail, _, _ = mod._diagnose_pipeline(
+        "欢迎来龙餐馆", [], [{"name": "x", "status": -1}], [], [], [], {"count": 0}, {"ready_to_play": False}
+    )
+    assert stage_fail == "offline_failed"
 
 
 if __name__ == "__main__":
