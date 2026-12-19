@@ -149,6 +149,8 @@ ensure_data_dirs() {
   install -d -m 700 "$MEDIA_DATA_DIR" "$MEDIA_DATA_DIR/backups" \
     "$MEDIA_DATA_DIR/moviepilot" "$MEDIA_DATA_DIR/moviepilot/config" "$MEDIA_DATA_DIR/moviepilot/core" \
     "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/openlist" "$MEDIA_DATA_DIR/mcp"
+  # OpenList v4.1+ 以容器内固定 UID/GID 1001:1001 运行
+  chown -R 1001:1001 "$MEDIA_DATA_DIR/openlist"
   install -d -m 755 \
     "$MEDIA_DATA_DIR/strm" \
     "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/movies/华语电影" "$MEDIA_DATA_DIR/strm/movies/外语电影" "$MEDIA_DATA_DIR/strm/movies/动画电影" \
