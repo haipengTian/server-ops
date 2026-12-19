@@ -126,15 +126,23 @@ check_docker() {
 
 ensure_data_dirs() {
   local sub
-  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config mcp strm strm/movies strm/tv strm/anime strm/study backups; do
+  for sub in "" moviepilot moviepilot/config moviepilot/core emby emby/config mcp backups \
+    strm strm/movies strm/movies/华语电影 strm/movies/外语电影 strm/movies/动画电影 \
+    strm/tv strm/tv/国产剧 strm/tv/欧美剧 strm/tv/亚洲剧 strm/tv/国漫 strm/tv/日番 strm/tv/其他动画 strm/tv/纪录片 strm/tv/综艺 strm/tv/儿童 \
+    strm/anime strm/study; do
     local target="$MEDIA_DATA_DIR${sub:+/$sub}"
     [[ ! -L $target ]] || die "数据目录不能是符号链接：$target"
   done
   install -d -m 700 "$MEDIA_DATA_DIR" "$MEDIA_DATA_DIR/backups" \
     "$MEDIA_DATA_DIR/moviepilot" "$MEDIA_DATA_DIR/moviepilot/config" "$MEDIA_DATA_DIR/moviepilot/core" \
     "$MEDIA_DATA_DIR/emby" "$MEDIA_DATA_DIR/emby/config" "$MEDIA_DATA_DIR/mcp"
-  install -d -m 755 "$MEDIA_DATA_DIR/strm" \
-    "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/tv" "$MEDIA_DATA_DIR/strm/anime" "$MEDIA_DATA_DIR/strm/study"
+  install -d -m 755 \
+    "$MEDIA_DATA_DIR/strm" \
+    "$MEDIA_DATA_DIR/strm/movies" "$MEDIA_DATA_DIR/strm/movies/华语电影" "$MEDIA_DATA_DIR/strm/movies/外语电影" "$MEDIA_DATA_DIR/strm/movies/动画电影" \
+    "$MEDIA_DATA_DIR/strm/tv" "$MEDIA_DATA_DIR/strm/tv/国产剧" "$MEDIA_DATA_DIR/strm/tv/欧美剧" "$MEDIA_DATA_DIR/strm/tv/亚洲剧" \
+    "$MEDIA_DATA_DIR/strm/tv/国漫" "$MEDIA_DATA_DIR/strm/tv/日番" "$MEDIA_DATA_DIR/strm/tv/其他动画" \
+    "$MEDIA_DATA_DIR/strm/tv/纪录片" "$MEDIA_DATA_DIR/strm/tv/综艺" "$MEDIA_DATA_DIR/strm/tv/儿童" \
+    "$MEDIA_DATA_DIR/strm/anime" "$MEDIA_DATA_DIR/strm/study"
 }
 
 check_mp_http() {
