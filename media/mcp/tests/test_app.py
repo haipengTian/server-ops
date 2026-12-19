@@ -12,13 +12,16 @@ def test_rank_pansou_multi_types():
     raw_115 = [
         {"url": "https://115cdn.com/s/cam1?password=1111", "note": "某电影 TC 枪版 1080P", "datetime": "2026-12-01T00:00:00Z"},
         {"url": "https://quark.cn/s/abc", "note": "某电影 4K", "datetime": "2026-12-01T00:00:00Z"},
+        {"url": "https://115cdn.com/s/rar1?password=9999", "note": "凡人修仙传 4K RAR 压缩包 解压密码123", "datetime": "2026-12-12T00:00:00Z"},
         {"url": "https://115cdn.com/s/good1080?password=2222", "note": "凡人修仙传 1080P 全集", "datetime": "2025-10-01T00:00:00Z"},
         {"url": "https://115cdn.com/s/best4k?password=3333", "note": "凡人修仙传 4K WEB-DL 内封简繁 全集", "datetime": "2026-12-10T00:00:00Z"},
     ]
     ranked = mod.rank_pansou_results(raw_115, limit=5, cloud_type="115")
-    assert len(ranked) == 2
+    assert len(ranked) == 3
     assert ranked[0]["url"].endswith("best4k?password=3333")
     assert ranked[0]["auto_import"] is True
+    assert ranked[-1]["url"].endswith("rar1?password=9999")
+    assert "warning" in ranked[-1]
 
     raw_mag = [
         {"url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "note": "星际穿越 2014 4K BluRay 内封简繁", "datetime": "2026-01-01T00:00:00Z"},

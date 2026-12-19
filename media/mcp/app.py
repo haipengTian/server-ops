@@ -45,6 +45,7 @@ MIKAN_BASE_URLS = [
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
 MP_SUB_POLL_MINUTES = max(10, int(os.environ.get("MP_SUB_POLL_MINUTES", "60")))
 MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "5")))
+ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
 
 BROWSER_HEADERS = {
@@ -89,6 +90,8 @@ JUNK_KEYWORDS = (
     "HC",
 )
 HD_MARKERS = ("4K", "2160P", "1080P", "WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX", "HDR", "高码", "蓝光")
+ARCHIVE_MARKERS = ("压缩包", "解压", "RAR", "ZIP", "7Z", "分卷")
+PACK_MARKERS = ("全集", "合集", "全季", "打包", "01-", "1-", "S01-", "001-")
 HEX40_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
 YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 NORM_RE = re.compile(r"[\s\-_.:：·,，。!！?？()（）\[\]【】《》'\"/\\]+")
@@ -165,6 +168,8 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
         score += 15
     if any(k in note for k in ("全集", "合集", "更至", "全", "年番")):
         score += 10
+    if any(k in upper or k in note for k in ARCHIVE_MARKERS):
+        score -= 35
     if re.search(r"(?<![A-Z])DV(?![A-Z])", upper) and "HDR" not in upper:
         score -= 20
 
@@ -203,20 +208,24 @@ def rank_pansou_results(
     )
     out = []
     for idx, (score, dt, item) in enumerate(scored[: max(1, min(limit, 20))], start=1):
-        out.append(
-            {
-                "rank": idx,
-                "cloud_type": cloud_type,
-                "auto_import": cloud_type in AUTO_IMPORT_TYPES,
-                "action_hint": action_hint,
-                "score": score,
-                "title": str(item.get("note") or "").strip(),
-                "url": str(item.get("url") or "").strip(),
-                "password": str(item.get("password") or "").strip(),
-                "source": str(item.get("source") or "").strip(),
-                "datetime": dt,
-            }
-        )
+        title_str = str(item.get("note") or "").strip()
+        upper_title = title_str.upper()
+        has_archive = any(k in upper_title or k in title_str for k in ARCHIVE_MARKERS)
+        entry = {
+            "rank": idx,
+            "cloud_type": cloud_type,
+            "auto_import": cloud_type in AUTO_IMPORT_TYPES,
+            "action_hint": action_hint,
+            "score": score,
+            "title": title_str,
+            "url": str(item.get("url") or "").strip(),
+            "password": str(item.get("password") or "").strip(),
+            "source": str(item.get("source") or "").strip(),
+            "datetime": dt,
+        }
+        if has_archive:
+            entry["warning"] = "疑似含压缩包(RAR/ZIP/7Z)，需115云解压后Emby才可播放"
+        out.append(entry)
     return out
 
 
@@ -477,6 +486,28 @@ class MoviePilotClient:
             "POST", "/api/v1/plugin/P115StrmHelper/offline_tasks", json_body={"page": 1, "limit": limit}
         )
 
+    async def list_115_dir(self, path: str = DEFAULT_SAVE_PATH) -> List[Dict[str, Any]]:
+        if not MP_API_TOKEN:
+            return []
+        norm_path = path.rstrip("/") + "/"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{MP_URL}/api/v1/storage/list",
+                headers={"X-API-KEY": MP_API_TOKEN},
+                json={"storage": "u115", "path": norm_path, "type": "dir"},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            data = body.get("data")
+            return data if isinstance(data, list) else []
+
+    async def trigger_manual_transfer(self, path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
+        return await self._bearer_request(
+            "POST",
+            "/api/v1/plugin/P115StrmHelper/manual_transfer",
+            json_body={"path": path.rstrip("/") or DEFAULT_SAVE_PATH},
+        )
+
 
 pansou_client = PanSouClient()
 mp_client = MoviePilotClient()
@@ -622,10 +653,12 @@ async def poll_mp_subscriptions_once(
             rec["name"] = name
             tried_set = set(rec.get("tried_keys") or [])
 
-            # Avoid repeatedly transferring the same movie within 7 days once already submitted
-            if mtype == "电影" and rec.get("fulfilled_at", 0) and (now_ts - float(rec["fulfilled_at"])) < 7 * 86400:
-                details.append({"id": sub_id, "name": name, "status": "movie_already_submitted"})
-                continue
+            # Avoid repeatedly transferring the same movie (7d) or same TV show (12h) to prevent duplicate grabs
+            if rec.get("fulfilled_at", 0):
+                cooldown = 7 * 86400 if mtype == "电影" else 12 * 3600
+                if (now_ts - float(rec["fulfilled_at"])) < cooldown:
+                    details.append({"id": sub_id, "name": name, "status": "cooldown_skip"})
+                    continue
 
             if fulfilled_count >= max_actions:
                 details.append({"id": sub_id, "name": name, "status": "deferred_rate_limit"})
@@ -647,10 +680,21 @@ async def poll_mp_subscriptions_once(
                     key = _item_key(ctype, cand["url"])
                     if key in tried_set:
                         continue
+                    if cand.get("warning"):
+                        continue
                     if matches_subscription_candidate(
                         cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
                     ):
                         candidates.append(cand)
+            # For TV/Anime, prioritize full season/multi-episode packs within the same source tier
+            if mtype == "电视剧" and len(candidates) > 1:
+                candidates.sort(
+                    key=lambda c: (
+                        0 if c["cloud_type"] == "115" else 1,
+                        0 if any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS) else 1,
+                        -int(c.get("score") or 0),
+                    )
+                )
 
             if not candidates:
                 details.append({"id": sub_id, "name": name, "status": "no_hd_match_yet"})
@@ -763,15 +807,44 @@ async def _mp_sub_poller_loop() -> None:
         await asyncio.sleep(MP_SUB_POLL_MINUTES * 60)
 
 
+async def check_and_organize_pending_once(path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
+    """Trigger P115StrmHelper manual_transfer when offline files are waiting in /待整理."""
+    if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
+        return {"triggered": False, "reason": "missing_mp_credentials"}
+    items = await mp_client.list_115_dir(path)
+    if not items:
+        return {"triggered": False, "pending_items": 0}
+    res = await mp_client.trigger_manual_transfer(path)
+    return {
+        "triggered": True,
+        "pending_items": len(items),
+        "sample": [str(it.get("name") or "") for it in items[:5]],
+        "response": res,
+    }
+
+
+async def _pending_organize_loop() -> None:
+    await asyncio.sleep(60)
+    while True:
+        try:
+            res = await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
+            if res.get("triggered"):
+                logger.info("Auto-triggered /待整理 organize: pending=%s", res.get("pending_items"))
+        except Exception as exc:
+            logger.exception("Pending organize loop error: %s", exc)
+        await asyncio.sleep(ORGANIZE_POLL_MINUTES * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     t_mikan = asyncio.create_task(_mikan_poller_loop())
     t_mpsub = asyncio.create_task(_mp_sub_poller_loop())
+    t_org = asyncio.create_task(_pending_organize_loop())
     try:
         yield
     finally:
-        for t in (t_mikan, t_mpsub):
+        for t in (t_mikan, t_mpsub, t_org):
             t.cancel()
             try:
                 await t
@@ -903,8 +976,8 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "run_now", "dry_run", "reset_sub"],
-                    "description": "status=查看最近巡检状态，run_now=立即执行一次订阅自动拉片，dry_run=仅试匹配不转存，reset_sub=清除某条订阅的已尝试记录",
+                    "enum": ["status", "run_now", "dry_run", "reset_sub", "organize_now"],
+                    "description": "status=查看最近巡检状态，run_now=立即执行一次订阅自动拉片，dry_run=仅试匹配不转存，reset_sub=清除某条订阅的已尝试记录，organize_now=立即触发115待整理目录整理入库Emby",
                 },
                 "sub_id": {"type": "integer", "description": "可选：指定 MoviePilot 订阅 ID"},
             },
@@ -1024,6 +1097,8 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             return {"removed": True, "subscription": removed}
         if action == "check_now":
             return await poll_mikan_once(target_sub_id=sid or None)
+        if action == "organize_now":
+            return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
         raise ValueError(f"不支持的 action: {action}")
 
     if name == "manage_mp_subscriptions":
@@ -1051,6 +1126,8 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             removed = state.get("subs", {}).pop(str(sub_id), None)
             _save_json(MP_SUB_STATE_FILE, state)
             return {"reset": removed is not None, "sub_id": sub_id}
+        if action == "organize_now":
+            return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
         raise ValueError(f"不支持的 action: {action}")
 
     raise ValueError(f"未知工具: {name}")
@@ -1074,7 +1151,7 @@ async def health() -> Dict[str, Any]:
     mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
     return {
         "status": "ok",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "pansou_configured": bool(PANSOU_USERNAME and PANSOU_PASSWORD),
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
@@ -1113,7 +1190,7 @@ async def mcp_endpoint(
             "result": {
                 "protocolVersion": client_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "media-mcp", "version": "1.2.0"},
+                "serverInfo": {"name": "media-mcp", "version": "1.3.0"},
             },
         }
 
