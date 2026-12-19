@@ -137,6 +137,38 @@ def test_normalize_quark_strm_rel_parts():
     assert mod.normalize_quark_strm_rel_parts(["星际穿越.mp4"], False) == ["星际穿越.mp4"]
 
 
+def test_strict_pansou_filters_and_public_bt_rss():
+    raw = [
+        {"url": "https://pan.quark.cn/s/ebook1", "note": "完美世界 辰东 小说全集 EPUB TXT", "datetime": "2026-10-01"},
+        {"url": "https://pan.quark.cn/s/mega1", "note": "500部国漫4K大合集 含完美世界", "datetime": "2026-10-01"},
+        {"url": "https://pan.quark.cn/s/zip1", "note": "完美世界 4K 全集 ZIP压缩包", "datetime": "2026-10-01"},
+        {"url": "https://pan.quark.cn/s/clean4k", "note": "完美世界 (2021) 4K WEB-DL 全集 中字", "datetime": "2026-10-01"},
+        {"url": "https://pan.quark.cn/s/unrelated", "note": "流浪地球2 4K 2023", "datetime": "2026-10-01"},
+    ]
+    ranked = mod.rank_pansou_results(raw, limit=5, cloud_type="quark", keyword="完美世界", quality="4k", exclude_archives=True)
+    assert len(ranked) == 2
+    assert ranked[0]["url"].endswith("clean4k")
+    assert all("ebook1" not in r["url"] and "zip1" not in r["url"] and "unrelated" not in r["url"] for r in ranked)
+
+    sample_nyaa = '''<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa">
+      <channel>
+        <item>
+          <title>[LoliHouse] Frieren - 01-28 [BDRip 1080p HEVC-10bit]</title>
+          <link>https://nyaa.si/view/123456</link>
+          <nyaa:infoHash>abcdef0123456789abcdef0123456789abcdef01</nyaa:infoHash>
+          <nyaa:size>12.5 GiB</nyaa:size>
+          <nyaa:seeders>88</nyaa:seeders>
+        </item>
+      </channel>
+    </rss>'''
+    parsed = mod.parse_public_bt_rss(sample_nyaa, "nyaa")
+    assert len(parsed) == 1
+    assert parsed[0]["seeders"] == 88
+    assert parsed[0]["size"] == "12.5 GiB"
+    assert parsed[0]["magnet"].startswith("magnet:?xt=urn:btih:abcdef0123456789")
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -146,4 +178,5 @@ if __name__ == "__main__":
     test_pipeline_diagnosis()
     test_ddp_comments_to_bili_xml()
     test_normalize_quark_strm_rel_parts()
+    test_strict_pansou_filters_and_public_bt_rss()
     print("ALL_MCP_TESTS_OK")

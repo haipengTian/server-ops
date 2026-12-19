@@ -32,7 +32,7 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -138,6 +138,7 @@ QUARK_CANONICAL_CATEGORY: Dict[str, str] = {
 }
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".flv", ".wmv", ".webm", ".rmvb", ".iso", ".m4v"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
 SKIP_SAVE_EXTS = {".rar", ".zip", ".7z", ".txt", ".url", ".html", ".htm", ".apk", ".exe", ".png", ".jpg", ".jpeg", ".gif"}
 
 ALL_CLOUD_TYPES = [
@@ -166,13 +167,36 @@ JUNK_KEYWORDS = (
     "花絮",
     "片段",
     "试看",
+    "小说",
+    "电子书",
+    "有声书",
+    "听书",
+    "漫画",
+    "绘本",
+    "壁纸",
+    "教程",
+    "网课",
+    "课件",
+    "源码",
+    "软件",
+    "游戏",
+    "原声带",
     "TC",
     "TS",
     "CAM",
     "HDCAM",
     "HDTS",
     "HC",
+    "EPUB",
+    "PDF",
+    "TXT",
+    "MOBI",
+    "AZW3",
+    "MP3",
+    "OST",
 )
+MEGA_COLLECTION_RE = re.compile(r"(?<!\d)\d{2,4}\s*部")
+NON_FIRST_PART_RE = re.compile(r"(?i)(?:\.part0*(?:[2-9]|\d{2,})\.rar|\.r\d{2}|\.z\d{2}|\.7z\.(?:0*(?:[2-9]|\d{2,})))$")
 HD_MARKERS = ("4K", "2160P", "1080P", "WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX", "HDR", "高码", "蓝光")
 ARCHIVE_MARKERS = ("压缩包", "解压", "RAR", "ZIP", "7Z", "分卷")
 EXTRA_HEAVY_MARKERS = ("特典", "特典映像", "BDMV", "原盘", "MENU", "扫图", "+SP", "SP+")
@@ -410,8 +434,16 @@ def build_openlist_strm_url(openlist_file_path: str, sign: str = "") -> str:
     return url
 
 
-def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional[int]:
-    """Filter obvious junk and rank PanSou items of any cloud/protocol type."""
+def score_pansou_item(
+    item: Dict[str, Any],
+    cloud_type: str = "115",
+    keyword: str = "",
+    quality: str = "",
+    year: str = "",
+    only_complete: bool = False,
+    exclude_archives: bool = False,
+) -> Optional[int]:
+    """Filter obvious junk/off-topic items and rank PanSou items of any cloud/protocol type."""
     note = str(item.get("note") or "")
     url = str(item.get("url") or "").strip()
     if not url:
@@ -433,7 +465,44 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
         elif bad in note:
             return None
 
+    has_archive = any(k in upper or k in note for k in ARCHIVE_MARKERS)
+    if exclude_archives and has_archive:
+        return None
+
+    q_filter = (quality or "").strip().lower()
+    if q_filter == "4k" and ("4K" not in upper and "2160P" not in upper):
+        return None
+    if q_filter == "1080p" and not any(k in upper for k in ("1080P", "4K", "2160P")):
+        return None
+
+    y_filter = str(year or "").strip()
+    if y_filter.isdigit() and len(y_filter) == 4:
+        target_y = int(y_filter)
+        found_years = [int(y) for y in YEAR_RE.findall(note)]
+        if found_years and not any(abs(y - target_y) <= 1 for y in found_years):
+            return None
+
+    if only_complete and not any(k in note or k in upper for k in PACK_MARKERS + ("完结", "全")):
+        return None
+
     score = 0
+    if keyword.strip():
+        norm_kw = _norm_text(keyword)
+        norm_note = _norm_text(note)
+        if norm_kw and norm_kw in norm_note:
+            score += 25
+        else:
+            tokens = [t for t in re.split(r"[\s/·\-_]+", keyword.strip()) if len(_norm_text(t)) >= 2]
+            if tokens:
+                hits = sum(1 for t in tokens if _norm_text(t) in norm_note)
+                if hits == 0:
+                    return None
+                score += int(15 * hits / len(tokens))
+            elif norm_kw and len(norm_kw) >= 2:
+                return None
+
+    if MEGA_COLLECTION_RE.search(note):
+        score -= 45
     if "4K" in upper or "2160P" in upper:
         score += 40
     elif "1080P" in upper:
@@ -444,7 +513,7 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
         score += 15
     if any(k in note for k in ("全集", "合集", "更至", "全", "年番")):
         score += 10
-    if any(k in upper or k in note for k in ARCHIVE_MARKERS):
+    if has_archive:
         score -= 35
     if any(k in upper or k in note for k in EXTRA_HEAVY_MARKERS):
         score -= 25
@@ -453,8 +522,8 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
 
     dt = str(item.get("datetime") or "")
     if dt[:4].isdigit():
-        year = int(dt[:4])
-        score += max(0, (year - 2022) * 4)
+        y_dt = int(dt[:4])
+        score += max(0, (y_dt - 2022) * 4)
     return score
 
 
@@ -462,6 +531,11 @@ def rank_pansou_results(
     items: List[Dict[str, Any]],
     limit: int = 8,
     cloud_type: str = "115",
+    keyword: str = "",
+    quality: str = "",
+    year: str = "",
+    only_complete: bool = False,
+    exclude_archives: bool = False,
 ) -> List[Dict[str, Any]]:
     scored: List[Tuple[int, str, Dict[str, Any]]] = []
     seen_keys = set()
@@ -472,7 +546,15 @@ def rank_pansou_results(
         k = _item_key(cloud_type, url)
         if k in seen_keys:
             continue
-        score = score_pansou_item(item, cloud_type=cloud_type)
+        score = score_pansou_item(
+            item,
+            cloud_type=cloud_type,
+            keyword=keyword,
+            quality=quality,
+            year=year,
+            only_complete=only_complete,
+            exclude_archives=exclude_archives,
+        )
         if score is None:
             continue
         seen_keys.add(k)
@@ -619,6 +701,126 @@ async def fetch_mikan_rss(path_and_query: str) -> Tuple[str, str]:
     raise RuntimeError(f"蜜柑计划 RSS 请求失败：{last_err}")
 
 
+def parse_public_bt_rss(xml_text: str, source_name: str) -> List[Dict[str, Any]]:
+    """Parse DMHY / Nyaa RSS feeds into clean magnet items suitable for 115 offline."""
+    items: List[Dict[str, Any]] = []
+    root = ET.fromstring(xml_text)
+    for elem in root.findall("./channel/item"):
+        title = (elem.findtext("title") or "").strip()
+        if not title:
+            continue
+        link = (elem.findtext("link") or "").strip()
+        pub_date = (elem.findtext("pubDate") or "").strip()
+        enclosure = elem.find("enclosure")
+        enc_url = enclosure.attrib.get("url", "").strip() if enclosure is not None else ""
+        size_str = ""
+        if enclosure is not None and str(enclosure.attrib.get("length", "")).isdigit():
+            size_str = _format_size(int(enclosure.attrib["length"]))
+
+        info_hash = ""
+        seeders = 0
+        for child in elem:
+            tag_low = child.tag.lower()
+            txt = (child.text or "").strip()
+            if tag_low.endswith("infohash") and txt:
+                info_hash = txt.lower()
+            elif tag_low.endswith("size") and txt and not size_str:
+                size_str = txt
+            elif tag_low.endswith("seeders") and txt.isdigit():
+                seeders = int(txt)
+
+        magnet = ""
+        if enc_url.lower().startswith("magnet:"):
+            magnet = enc_url
+        if not info_hash:
+            for cand in (magnet, enc_url, link):
+                m = HEX40_RE.search(cand)
+                if m:
+                    info_hash = m.group(1).lower()
+                    break
+        if not magnet:
+            if info_hash:
+                magnet = f"magnet:?xt=urn:btih:{info_hash}&dn={quote(title)}"
+            elif enc_url:
+                magnet = enc_url
+            else:
+                continue
+
+        items.append(
+            {
+                "source": source_name,
+                "uid": info_hash or magnet,
+                "title": title,
+                "size": size_str,
+                "seeders": seeders,
+                "pub_date": pub_date,
+                "magnet": magnet,
+                "page": link,
+                "action_hint": "submit_115_offline（公开BT无压缩包无考核，可直接115离线）",
+            }
+        )
+    return items
+
+
+async def search_public_bt_sources(
+    keyword: str, source: str = "all", filter_text: str = "", limit: int = 10
+) -> Dict[str, Any]:
+    """Query DMHY and/or Nyaa public RSS feeds concurrently."""
+    kw = keyword.strip()
+    if not kw:
+        raise ValueError("keyword 不能为空")
+    src = (source or "all").strip().lower()
+    targets: List[Tuple[str, str]] = []
+    if src in ("all", "dmhy"):
+        targets.append(("dmhy", f"https://share.dmhy.org/topics/rss/rss.xml?keyword={quote(kw)}"))
+    if src in ("all", "nyaa"):
+        targets.append(("nyaa", f"https://nyaa.si/?page=rss&q={quote(kw)}&c=0_0&f=0"))
+    if not targets:
+        targets = [
+            ("dmhy", f"https://share.dmhy.org/topics/rss/rss.xml?keyword={quote(kw)}"),
+            ("nyaa", f"https://nyaa.si/?page=rss&q={quote(kw)}&c=0_0&f=0"),
+        ]
+
+    async def _fetch_one(name: str, url: str) -> Tuple[str, List[Dict[str, Any]], str]:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=True, headers=BROWSER_HEADERS
+            ) as client:
+                r = await client.get(url)
+                r.raise_for_status()
+                if "<rss" not in r.text[:600] and "<channel" not in r.text[:600]:
+                    return name, [], "返回非 RSS 内容"
+                return name, parse_public_bt_rss(r.text, name), ""
+        except Exception as exc:
+            return name, [], str(exc)
+
+    fetched = await asyncio.gather(*(_fetch_one(n, u) for n, u in targets))
+    merged: List[Dict[str, Any]] = []
+    errors: Dict[str, str] = {}
+    seen_uids: set[str] = set()
+    for name, rows, err in fetched:
+        if err:
+            errors[name] = err
+        for row in rows:
+            if row["uid"] in seen_uids:
+                continue
+            if filter_text and not _matches_filters(row["title"], filter_text, ""):
+                continue
+            if is_non_feature_media(row["title"]):
+                continue
+            seen_uids.add(row["uid"])
+            merged.append(row)
+
+    merged.sort(key=lambda r: (int(r.get("seeders") or 0), str(r.get("pub_date") or "")), reverse=True)
+    return {
+        "keyword": kw,
+        "source": src,
+        "total_matched": len(merged),
+        "results": merged[: max(1, min(limit, 20))],
+        "errors": errors,
+    }
+
+
 class PanSouClient:
     def __init__(self) -> None:
         self._token: str = ""
@@ -645,6 +847,10 @@ class PanSouClient:
         keyword: str,
         cloud_types: Optional[List[str]] = None,
         limit_per_type: int = 6,
+        quality: str = "",
+        year: str = "",
+        only_complete: bool = False,
+        exclude_archives: bool = False,
     ) -> Dict[str, List[Dict[str, Any]]]:
         types = [t.strip().lower() for t in (cloud_types or DEFAULT_MULTI_TYPES) if t.strip()]
         if not types:
@@ -671,7 +877,16 @@ class PanSouClient:
             out: Dict[str, List[Dict[str, Any]]] = {}
             for t in types:
                 raw_items = merged.get(t) or []
-                out[t] = rank_pansou_results(raw_items, limit=limit_per_type, cloud_type=t)
+                out[t] = rank_pansou_results(
+                    raw_items,
+                    limit=limit_per_type,
+                    cloud_type=t,
+                    keyword=keyword,
+                    quality=quality,
+                    year=year,
+                    only_complete=only_complete,
+                    exclude_archives=exclude_archives,
+                )
             return out
 
 
@@ -1108,6 +1323,160 @@ class QuarkClient:
                 raise RuntimeError(f"夸克重命名失败：{body.get('message') or body}")
             return {"renamed": True, "from": full_path, "to": "/" + "/".join(parts[:-1] + [clean_new])}
 
+    async def _resolve_dir_fid(self, client: httpx.AsyncClient, full_path: str) -> str:
+        parts = [p for p in full_path.strip("/").split("/") if p]
+        cur_fid = "0"
+        for seg in parts:
+            items = await self._list_dir(client, cur_fid)
+            matched = next(
+                (str(it["fid"]) for it in items if it.get("dir") and str(it.get("file_name") or "") == seg),
+                None,
+            )
+            if not matched:
+                raise RuntimeError(f"夸克目录不存在：{seg} ({full_path})")
+            cur_fid = matched
+        return cur_fid
+
+    async def _delete_fids(self, client: httpx.AsyncClient, fids: List[str]) -> bool:
+        if not fids:
+            return False
+        resp = await client.post(
+            f"{self.BASE}/1/clouddrive/file/delete",
+            headers=self._headers(),
+            params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+            json={"action_type": 2, "filelist": fids, "exclude_fids": []},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        return body.get("code") in (0, None) or body.get("status") == 200
+
+    async def _unarchive_one(
+        self,
+        client: httpx.AsyncClient,
+        archive_fid: str,
+        to_pdir_fid: str,
+        password: str = "",
+        poll_seconds: int = 45,
+    ) -> Dict[str, Any]:
+        """Trigger Quark SVIP cloud extraction via /1/clouddrive/archive/unarchive and poll status."""
+        resp = await client.post(
+            f"{self.BASE}/1/clouddrive/archive/unarchive",
+            headers=self._headers(),
+            params={"uc_param_str": "", "fr": "pc", "pr": "ucpro"},
+            json={
+                "fid": archive_fid,
+                "to_pdir_fid": to_pdir_fid,
+                "conflict_mode": 3,
+                "suffix_type": 0,
+                "pwd": password or "",
+                "select_mode": 0,
+            },
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("code") not in (0, None) and body.get("status") != 200:
+            return {"ok": False, "status": "rejected", "error": str(body.get("message") or body)}
+
+        data = body.get("data") or {}
+        task_id = data.get("task_id") or data.get("taskId")
+        if not task_id:
+            return {"ok": True, "status": "submitted", "raw": data}
+
+        retries = max(5, poll_seconds // 2)
+        for idx in range(retries):
+            await asyncio.sleep(2.0)
+            t_resp = await client.get(
+                f"{self.BASE}/1/clouddrive/task",
+                headers=self._headers(),
+                params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": idx},
+            )
+            if t_resp.status_code != 200:
+                continue
+            t_data = (t_resp.json() or {}).get("data") or {}
+            st = t_data.get("status")
+            if st == 2:
+                return {"ok": True, "status": "finished", "task_id": task_id}
+            if st == 3:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "task_id": task_id,
+                    "error": str(t_data.get("message") or t_data),
+                }
+        return {"ok": True, "status": "running_in_cloud", "task_id": task_id}
+
+    async def extract_archives_in_dir(
+        self,
+        quark_dir: str,
+        password: str = "",
+        delete_after: bool = False,
+        max_files: int = 10,
+        max_depth: int = 2,
+    ) -> Dict[str, Any]:
+        """Find .zip/.rar/.7z files under quark_dir and cloud-extract them on Quark SVIP."""
+        clean_dir = "/" + quark_dir.strip("/")
+        cap = max(1, min(int(max_files or 10), 25))
+        archives: List[Tuple[str, str, str, int]] = []  # (fid, parent_fid, rel_name, size)
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            root_fid = await self._resolve_dir_fid(client, clean_dir)
+
+            async def _walk(dir_fid: str, prefix: str, depth: int) -> None:
+                if depth > max_depth or len(archives) >= cap * 2:
+                    return
+                items = await self._list_dir(client, dir_fid)
+                for it in items:
+                    fname = str(it.get("file_name") or "").strip()
+                    fid = str(it.get("fid") or "")
+                    if not fname or not fid:
+                        continue
+                    rel = f"{prefix}/{fname}" if prefix else fname
+                    if it.get("dir"):
+                        await _walk(fid, rel, depth + 1)
+                    else:
+                        ext = Path(fname).suffix.lower()
+                        if ext in ARCHIVE_EXTS and not NON_FIRST_PART_RE.search(fname):
+                            archives.append((fid, dir_fid, rel, int(it.get("size") or 0)))
+
+            await _walk(root_fid, "", 0)
+            if not archives:
+                return {"quark_dir": clean_dir, "found": 0, "extracted": [], "running_in_cloud": [], "failed": [], "deleted": 0}
+
+            extracted: List[Dict[str, Any]] = []
+            running: List[Dict[str, Any]] = []
+            failed: List[Dict[str, Any]] = []
+            done_fids: List[str] = []
+
+            for fid, parent_fid, rel_name, sz in archives[:cap]:
+                res = await self._unarchive_one(client, fid, parent_fid, password=password)
+                entry = {"file": rel_name, "size": _format_size(sz), **res}
+                if res.get("status") == "finished":
+                    extracted.append(entry)
+                    done_fids.append(fid)
+                elif res.get("ok"):
+                    running.append(entry)
+                else:
+                    failed.append(entry)
+
+            deleted = 0
+            if delete_after and done_fids:
+                try:
+                    if await self._delete_fids(client, done_fids):
+                        deleted = len(done_fids)
+                except Exception as exc:
+                    logger.warning("Delete extracted Quark archives failed: %s", exc)
+
+        return {
+            "quark_dir": clean_dir,
+            "found": len(archives),
+            "processed": min(len(archives), cap),
+            "remaining": max(0, len(archives) - cap),
+            "extracted": extracted,
+            "running_in_cloud": running,
+            "failed": failed,
+            "deleted": deleted,
+        }
+
     async def _share_detail(
         self, client: httpx.AsyncClient, pwd_id: str, stoken: str, pdir_fid: str = "0"
     ) -> List[Dict[str, Any]]:
@@ -1136,6 +1505,8 @@ class QuarkClient:
         media_type: str = "电影",
         title: str = "",
         year: str = "",
+        auto_extract: bool = False,
+        extract_password: str = "",
     ) -> Dict[str, Any]:
         pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
         canon_cat, local_rel = resolve_quark_category(category, media_type=media_type)
@@ -1183,13 +1554,22 @@ class QuarkClient:
             saved_names: List[str] = []
             skipped_junk: List[str] = []
             skipped_archives = 0
+            saved_archives = 0
             for it in raw_list:
                 fname = str(it.get("file_name") or "")
                 is_dir = bool(it.get("dir"))
                 ext = Path(fname).suffix.lower()
-                if not is_dir and ext in SKIP_SAVE_EXTS:
-                    if ext in {".rar", ".zip", ".7z"}:
+                if not is_dir and ext in ARCHIVE_EXTS:
+                    if auto_extract:
+                        if it.get("fid") and it.get("share_fid_token"):
+                            fid_list.append(str(it["fid"]))
+                            tok_list.append(str(it["share_fid_token"]))
+                            saved_names.append(fname)
+                            saved_archives += 1
+                    else:
                         skipped_archives += 1
+                    continue
+                if not is_dir and ext in SKIP_SAVE_EXTS:
                     continue
                 if is_non_feature_media(fname):
                     skipped_junk.append(fname)
@@ -1200,7 +1580,12 @@ class QuarkClient:
                     saved_names.append(fname)
 
             if not fid_list:
-                raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有压缩包/预告片/垃圾文件）")
+                if skipped_archives > 0:
+                    raise RuntimeError(
+                        f"该夸克分享内仅有压缩包（共 {skipped_archives} 个 .zip/.rar/.7z），未发现直接可播视频。"
+                        "如需自动云解压，请传 auto_extract=true（有密码同时传 extract_password）再调用 transfer_quark_share，或换其他无压缩包链接。"
+                    )
+                raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有预告片或垃圾文件）")
 
             # 3. Ensure target folder /媒体库/<canon_cat>[/<std_folder>]
             to_pdir_fid = await self.ensure_dir(client, quark_target_dir)
@@ -1251,6 +1636,15 @@ class QuarkClient:
                     if t_data.get("status") == 3:
                         raise RuntimeError(f"夸克异步转存任务失败：{t_data.get('message') or t_data}")
 
+        extract_res = None
+        if auto_extract:
+            try:
+                extract_res = await self.extract_archives_in_dir(
+                    quark_target_dir, password=extract_password, delete_after=False, max_files=10
+                )
+            except Exception as exc:
+                extract_res = {"error": str(exc)}
+
         return {
             "saved": True,
             "task_status": task_status,
@@ -1259,6 +1653,8 @@ class QuarkClient:
             "items": saved_names,
             "skipped_junk": skipped_junk,
             "skipped_archives": skipped_archives,
+            "saved_archives": saved_archives,
+            "cloud_extract": extract_res,
         }
 
 
@@ -2146,7 +2542,7 @@ app = FastAPI(title="media-mcp", lifespan=lifespan)
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_pansou_all",
-        "description": "在自建 PanSou (sou.thpvip.com) 进行全源分层搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动过滤枪版预告并对压缩包降权提醒。其中 115 可直接 transfer_115_share 秒存入 Emby，magnet/ed2k 可 submit_115_offline 离线入 Emby，quark 可 transfer_quark_share 秒存夸克 SVIP 并自动生成 STRM 入 Emby。",
+        "description": "在自建 PanSou (sou.thpvip.com) 进行全源强筛选搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动校验片名相关性、屏蔽小说/漫画/PDF/枪版/预告并对大合集与压缩包降权，支持按画质(4k/1080p)、年份、只要全集、排除压缩包精准过滤。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2156,6 +2552,10 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "可选：指定搜索类型，默认 ['115','magnet','ed2k','quark']，也支持 baidu/aliyun/123/tianyi/uc/xunlei",
                 },
+                "quality": {"type": "string", "enum": ["", "4k", "1080p"], "description": "可选：画质硬过滤（4k 或 1080p）", "default": ""},
+                "year": {"type": "string", "description": "可选：4位年份过滤（如 2024）", "default": ""},
+                "only_complete": {"type": "boolean", "description": "可选：只看全集/合集/完结资源，默认 false", "default": False},
+                "exclude_archives": {"type": "boolean", "description": "可选：直接过滤掉标题带 ZIP/RAR/压缩包 的结果，默认 false", "default": False},
                 "limit_per_type": {"type": "integer", "description": "每种类型最多返回条数（1-10，默认 5）", "default": 5},
             },
             "required": ["keyword"],
@@ -2188,7 +2588,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "transfer_quark_share",
-        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）秒转存到夸克 SVIP 对应分类标准目录（/媒体库/<分类>/<片名 (年份)>），自动剥离火星文/防和谐外层目录并规范 Season 1~N / Season 0 结构生成 .strm 入库 Emby。调用时请务必传入标准中文 title 和 year（如有），避免 Emby 刮削错乱；隐私资源改用 115 磁力离线。",
+        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）秒转存到夸克 SVIP 对应分类标准目录（/媒体库/<分类>/<片名 (年份)>），自动剥离火星文/防和谐外层目录并规范 Season 1~N / Season 0 结构生成 .strm 入库 Emby。若链接内是压缩包且用户希望云解压，可设 auto_extract=true 自动调用夸克 SVIP 云端解压再刷入 Emby。调用时务必传入标准中文 title 和 year。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2201,8 +2601,24 @@ TOOLS: List[Dict[str, Any]] = [
                 "title": {"type": "string", "description": "强烈建议填标准片名（如：斗破苍穹、完美世界、星际穿越），用于创建规范目录避免火星文导致刮削失败", "default": ""},
                 "year": {"type": "string", "description": "可选：4 位首播/上映年份（如 2017、2021）", "default": ""},
                 "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
+                "auto_extract": {"type": "boolean", "description": "可选：遇到压缩包(.zip/.rar/.7z)时是否转存后自动调用夸克SVIP云解压，默认 false", "default": False},
+                "extract_password": {"type": "string", "description": "可选：压缩包解压密码（如有）", "default": ""},
             },
             "required": ["share_url"],
+        },
+    },
+    {
+        "name": "extract_quark_archives",
+        "description": "扫描夸克网盘指定目录（含 2 层子目录）里的 .zip/.rar/.7z 压缩包，调用夸克 SVIP 云端在线解压（0 VPS 流量与硬盘占用），解压完成后自动生成 .strm 刷新 Emby。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "quark_dir": {"type": "string", "description": "夸克目录路径，例如：/媒体库/国漫/完美世界 (2021)"},
+                "password": {"type": "string", "description": "可选：压缩包解压密码", "default": ""},
+                "delete_after": {"type": "boolean", "description": "解压完成后是否删除原压缩包释放空间，默认 false", "default": False},
+                "max_files": {"type": "integer", "description": "本次最多解压几个压缩包（1-25，默认 10）", "default": 10},
+            },
+            "required": ["quark_dir"],
         },
     },
     {
@@ -2293,6 +2709,20 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "search_public_bt",
+        "description": "搜索公开 BT 站（动漫花园 DMHY + Nyaa）干净无压缩包的磁力链接（含大小与做种数），无 passkey 与保种考核，可直接配合 submit_115_offline 秒离进 115 入库 Emby，非常适合动漫、日剧、欧美剧与完整合集。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "片名或关键词（中/英文均可）"},
+                "source": {"type": "string", "enum": ["all", "dmhy", "nyaa"], "description": "搜索站点，默认 all（同时查 DMHY 和 Nyaa）", "default": "all"},
+                "filter": {"type": "string", "description": "可选：标题必须包含的筛选词（空格分隔），如 1080p 简日", "default": ""},
+                "limit": {"type": "integer", "description": "返回条数（1-20，默认 10）", "default": 10},
+            },
+            "required": ["keyword"],
+        },
+    },
+    {
         "name": "check_media_pipeline",
         "description": "一键追踪某部影视/动漫从「订阅 → 115离线 → 115:/待整理 → MoviePilot整理记录(含失败原因) → 本地.strm → Emby入库」的全链路当前进度，直接定位卡在哪一步以及该如何处理。",
         "inputSchema": {
@@ -2316,7 +2746,15 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         if not valid_types:
             valid_types = list(DEFAULT_MULTI_TYPES)
         limit_per = max(1, min(int(args.get("limit_per_type") or 5), 10))
-        grouped = await pansou_client.search_types(keyword, cloud_types=valid_types, limit_per_type=limit_per)
+        grouped = await pansou_client.search_types(
+            keyword,
+            cloud_types=valid_types,
+            limit_per_type=limit_per,
+            quality=str(args.get("quality") or ""),
+            year=str(args.get("year") or ""),
+            only_complete=bool(args.get("only_complete", False)),
+            exclude_archives=bool(args.get("exclude_archives", False)),
+        )
         auto_importable = {t: grouped.get(t, []) for t in valid_types if t in AUTO_IMPORT_TYPES}
         other_clouds = {t: grouped.get(t, []) for t in valid_types if t not in AUTO_IMPORT_TYPES}
         return {
@@ -2354,10 +2792,18 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         passcode = str(args.get("passcode") or "").strip()
         title = str(args.get("title") or "").strip()
         year = str(args.get("year") or "").strip()
+        auto_extract = bool(args.get("auto_extract", False))
+        extract_password = str(args.get("extract_password") or "").strip()
         if not share_url:
             raise ValueError("share_url 不能为空")
         save_res = await quark_client.transfer_share(
-            share_url, category=category, passcode=passcode, title=title, year=year
+            share_url,
+            category=category,
+            passcode=passcode,
+            title=title,
+            year=year,
+            auto_extract=auto_extract,
+            extract_password=extract_password,
         )
         # Trigger immediate OpenList STRM sync for that category so Emby picks it up in ~10s
         canon_cat, _ = resolve_quark_category(category)
@@ -2368,6 +2814,27 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             sync_res = {"synced": False, "error": str(exc)}
         save_res["strm_sync"] = sync_res
         return save_res
+
+    if name == "extract_quark_archives":
+        quark_dir = str(args.get("quark_dir") or "").strip()
+        if not quark_dir:
+            raise ValueError("quark_dir 不能为空")
+        password = str(args.get("password") or "").strip()
+        delete_after = bool(args.get("delete_after", False))
+        max_files = int(args.get("max_files") or 10)
+        res = await quark_client.extract_archives_in_dir(
+            quark_dir, password=password, delete_after=delete_after, max_files=max_files
+        )
+        # If target is under /媒体库/<category>, sync STRM right after cloud extraction
+        parts = [p for p in quark_dir.strip("/").split("/") if p]
+        cat_hint = parts[1] if len(parts) >= 2 and parts[0] == "媒体库" and parts[1] in QUARK_CATEGORY_TO_LOCAL else ""
+        if res.get("extracted"):
+            try:
+                async with quark_sync_lock:
+                    res["strm_sync"] = await openlist_client.sync_quark_strm(only_category=cat_hint)
+            except Exception as exc:
+                res["strm_sync"] = {"synced": False, "error": str(exc)}
+        return res
 
     if name == "sync_quark_strm":
         cat = str(args.get("category") or "").strip()
@@ -2470,6 +2937,13 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         if action == "organize_now":
             return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
         raise ValueError(f"不支持的 action: {action}")
+
+    if name == "search_public_bt":
+        keyword = str(args.get("keyword") or "").strip()
+        source = str(args.get("source") or "all").strip()
+        flt = str(args.get("filter") or "").strip()
+        limit = int(args.get("limit") or 10)
+        return await search_public_bt_sources(keyword, source=source, filter_text=flt, limit=limit)
 
     if name == "check_media_pipeline":
         keyword = str(args.get("keyword") or "").strip()
