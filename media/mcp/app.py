@@ -848,7 +848,7 @@ class JyhuiClient:
     DETAIL_YEAR_RE = re.compile(r'年份.*?(\b(?:19|20)\d{2}\b)', re.S)
 
     def __init__(self) -> None:
-        self._cookies: Dict[str, str] = {}
+        self._cookies: List[Tuple[str, str, str, str]] = []
         self._login_ts: float = 0.0
         self._last_req_ts: float = 0.0
         self._lock = asyncio.Lock()
@@ -960,14 +960,21 @@ class JyhuiClient:
         body = resp.json()
         if not body.get("success"):
             raise RuntimeError(f"极影会登录失败：{body.get('data') or body}")
-        self._cookies = dict(client.cookies)
+        # WordPress sets duplicate cookie names on different paths (/wp-admin vs /wp-content/plugins);
+        # avoid dict(client.cookies) which raises httpx.CookieConflict.
+        self._cookies = [
+            (c.name, c.value, c.domain or "", c.path or "/")
+            for c in client.cookies.jar
+            if c.name and c.value is not None
+        ]
         self._login_ts = time.time()
 
     async def _get_html(self, client: httpx.AsyncClient, url: str) -> str:
         if not self._cookies or (time.time() - self._login_ts) > 6 * 3600:
             await self._login(client)
         else:
-            client.cookies.update(self._cookies)
+            for cname, cval, cdom, cpath in self._cookies:
+                client.cookies.set(cname, cval, domain=cdom, path=cpath)
         await self._polite_wait()
         resp = await client.get(url, headers={**BROWSER_HEADERS, "Referer": f"{JYHUI_URL}/"}, follow_redirects=True)
         if "login-gate" in str(resp.url):
