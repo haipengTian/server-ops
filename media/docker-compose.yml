@@ -5,12 +5,12 @@ services:
     security_opt: [no-new-privileges:true]
     ports:
       - "127.0.0.1:${MP_HOST_PORT:-3020}:3000"
-      # Emby 302 反向代理插件独立监听端口（0 带宽中转直连 115 CDN）
+      # Emby 302 反向代理插件独立监听端口（0 带宽中转直连 115 / 夸克 CDN）
       - "127.0.0.1:${EMBY_302_HOST_PORT:-8099}:8099"
     volumes:
       - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/config:/config:Z
       - ${MEDIA_DATA_DIR:-/opt/media}/moviepilot/core:/moviepilot/.cloakbrowser:Z
-      # 共享 STRM 目录必须使用小写 :z，确保 MoviePilot 与 Emby 在 SELinux 下可共同访问
+      # 共享 STRM 目录必须使用小写 :z，确保 MoviePilot、Emby 与 media-mcp 在 SELinux 下可共同访问
       - ${MEDIA_DATA_DIR:-/opt/media}/strm:/media:z
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -54,6 +54,27 @@ services:
     networks:
       - media-net
 
+  openlist:
+    image: ${OPENLIST_IMAGE:-openlistteam/openlist:latest}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${OPENLIST_HOST_PORT:-5244}:5244"
+    volumes:
+      - ${MEDIA_DATA_DIR:-/opt/media}/openlist:/opt/openlist/data:Z
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      UMASK: "022"
+    mem_limit: ${OPENLIST_MEM_LIMIT:-256m}
+    cpus: ${OPENLIST_CPUS:-0.5}
+    pids_limit: 128
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
   media-mcp:
     build: ./mcp
     image: server-ops/media-mcp:local
@@ -63,9 +84,12 @@ services:
       - "127.0.0.1:${MCP_HOST_PORT:-8089}:8080"
     volumes:
       - ${MEDIA_DATA_DIR:-/opt/media}/mcp:/data:Z
+      # 挂载共享 STRM 目录，用于将夸克网盘文件生成 .strm 供 Emby 实时监视入库
+      - ${MEDIA_DATA_DIR:-/opt/media}/strm:/media:z
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       MCP_DATA_DIR: /data
+      STRM_MEDIA_ROOT: /media
       PANSOU_URL: ${PANSOU_URL:-https://sou.thpvip.com}
       PANSOU_USERNAME: ${PANSOU_USERNAME:-}
       PANSOU_PASSWORD: ${PANSOU_PASSWORD:-}
@@ -73,10 +97,18 @@ services:
       MP_API_TOKEN: ${MP_API_TOKEN:-}
       MP_USERNAME: ${MP_USERNAME:-}
       MP_PASSWORD: ${MP_PASSWORD:-}
+      OPENLIST_INTERNAL_URL: http://openlist:5244
+      OPENLIST_QUARK_MOUNT: /quark
+      OPENLIST_USERNAME: ${OPENLIST_USERNAME:-}
+      OPENLIST_PASSWORD: ${OPENLIST_PASSWORD:-}
+      QUARK_COOKIE_FILE: /data/quark.cookie
+      QUARK_STRM_MIN_MB: "50"
+      QUARK_STRM_POLL_MINUTES: "30"
       DEFAULT_SAVE_PATH: /待整理
       MIKAN_POLL_MINUTES: "30"
       MP_SUB_POLL_MINUTES: "60"
       MP_SUB_MAX_PER_CYCLE: "5"
+      ORGANIZE_POLL_MINUTES: "15"
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     mem_limit: ${MCP_MEM_LIMIT:-192m}
     cpus: ${MCP_CPUS:-0.5}

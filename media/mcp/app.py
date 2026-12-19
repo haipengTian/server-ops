@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -10,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -23,6 +24,7 @@ logging.basicConfig(
 logger = logging.getLogger("media-mcp")
 
 DATA_DIR = Path(os.environ.get("MCP_DATA_DIR", "/data"))
+STRM_MEDIA_ROOT = Path(os.environ.get("STRM_MEDIA_ROOT", "/media"))
 SUBS_FILE = DATA_DIR / "mikan_subs.json"
 SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
@@ -35,6 +37,14 @@ MP_URL = os.environ.get("MP_INTERNAL_URL", "http://moviepilot:3000").rstrip("/")
 MP_API_TOKEN = os.environ.get("MP_API_TOKEN", "")
 MP_USERNAME = os.environ.get("MP_USERNAME", "")
 MP_PASSWORD = os.environ.get("MP_PASSWORD", "")
+
+OPENLIST_URL = os.environ.get("OPENLIST_INTERNAL_URL", "http://openlist:5244").rstrip("/")
+OPENLIST_QUARK_MOUNT = "/" + os.environ.get("OPENLIST_QUARK_MOUNT", "/quark").strip("/")
+OPENLIST_USERNAME = os.environ.get("OPENLIST_USERNAME", "")
+OPENLIST_PASSWORD = os.environ.get("OPENLIST_PASSWORD", "")
+QUARK_COOKIE_FILE = Path(os.environ.get("QUARK_COOKIE_FILE", "/data/quark.cookie"))
+QUARK_STRM_MIN_BYTES = max(1, int(os.environ.get("QUARK_STRM_MIN_MB", "50"))) * 1024 * 1024
+QUARK_STRM_POLL_MINUTES = max(5, int(os.environ.get("QUARK_STRM_POLL_MINUTES", "30")))
 
 DEFAULT_SAVE_PATH = os.environ.get("DEFAULT_SAVE_PATH", "/待整理")
 MIKAN_BASE_URLS = [
@@ -56,6 +66,68 @@ BROWSER_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
+QUARK_HEADERS_BASE = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 "
+        "Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
+    ),
+    "Referer": "https://pan.quark.cn/",
+    "Origin": "https://pan.quark.cn",
+    "Accept": "application/json, text/plain, */*",
+}
+
+# Maps Quark /媒体库/<category> directly to Emby's fine-grained local STRM folders
+QUARK_CATEGORY_TO_LOCAL: Dict[str, str] = {
+    "华语电影": "movies/华语电影",
+    "外语电影": "movies/外语电影",
+    "动画电影": "movies/动画电影",
+    "国产剧": "tv/国产剧",
+    "国产剧集": "tv/国产剧",
+    "欧美剧": "tv/欧美剧",
+    "欧美剧集": "tv/欧美剧",
+    "亚洲剧": "tv/亚洲剧",
+    "日韩亚洲剧": "tv/亚洲剧",
+    "国漫": "tv/国漫",
+    "国产动漫": "tv/国漫",
+    "日番": "tv/日番",
+    "动漫剧集": "tv/日番",
+    "其他动画": "tv/其他动画",
+    "纪录片": "tv/纪录片",
+    "记录纪实": "tv/纪录片",
+    "综艺": "tv/综艺",
+    "综艺节目": "tv/综艺",
+    "儿童": "tv/儿童",
+    "儿童剧集": "tv/儿童",
+}
+
+# Canonical Quark folder name for each category alias
+QUARK_CANONICAL_CATEGORY: Dict[str, str] = {
+    "华语电影": "华语电影",
+    "外语电影": "外语电影",
+    "动画电影": "动画电影",
+    "国产剧": "国产剧",
+    "国产剧集": "国产剧",
+    "欧美剧": "欧美剧",
+    "欧美剧集": "欧美剧",
+    "亚洲剧": "亚洲剧",
+    "日韩亚洲剧": "亚洲剧",
+    "国漫": "国漫",
+    "国产动漫": "国漫",
+    "日番": "日番",
+    "动漫剧集": "日番",
+    "其他动画": "其他动画",
+    "纪录片": "纪录片",
+    "记录纪实": "纪录片",
+    "综艺": "综艺",
+    "综艺节目": "综艺",
+    "儿童": "儿童",
+    "儿童剧集": "儿童",
+}
+
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".flv", ".wmv", ".webm", ".rmvb", ".iso", ".m4v"}
+SKIP_SAVE_EXTS = {".rar", ".zip", ".7z", ".txt", ".url", ".html", ".htm", ".apk", ".exe", ".png", ".jpg", ".jpeg", ".gif"}
+
 ALL_CLOUD_TYPES = [
     "115",
     "magnet",
@@ -71,7 +143,7 @@ ALL_CLOUD_TYPES = [
     "pikpak",
 ]
 DEFAULT_MULTI_TYPES = ["115", "magnet", "ed2k", "quark"]
-AUTO_IMPORT_TYPES = {"115", "magnet", "ed2k"}
+AUTO_IMPORT_TYPES = {"115", "magnet", "ed2k", "quark"}
 
 JUNK_KEYWORDS = (
     "枪版",
@@ -95,6 +167,7 @@ PACK_MARKERS = ("全集", "合集", "全季", "打包", "01-", "1-", "S01-", "00
 HEX40_RE = re.compile(r"\b([a-fA-F0-9]{40})\b")
 YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 NORM_RE = re.compile(r"[\s\-_.:：·,，。!！?？()（）\[\]【】《》'\"/\\]+")
+QUARK_URL_RE = re.compile(r"pan\.quark\.cn/s/([A-Za-z0-9]+)")
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -111,6 +184,18 @@ def _save_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def _read_quark_cookie() -> str:
+    env_cookie = os.environ.get("QUARK_COOKIE", "").strip()
+    if env_cookie:
+        return env_cookie
+    try:
+        if QUARK_COOKIE_FILE.exists():
+            return QUARK_COOKIE_FILE.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _format_size(num_bytes: int) -> str:
@@ -133,7 +218,62 @@ def _item_key(cloud_type: str, url: str) -> str:
         m = HEX40_RE.search(url)
         if m:
             return f"magnet:{m.group(1).lower()}"
+    if cloud_type == "quark":
+        m = QUARK_URL_RE.search(url)
+        if m:
+            return f"quark:{m.group(1)}"
     return f"{cloud_type}:{url.strip()}"
+
+
+def parse_quark_share_url(share_url: str, passcode: str = "") -> Tuple[str, str]:
+    """Extract (pwd_id, passcode) from a Quark share URL."""
+    m = QUARK_URL_RE.search(share_url or "")
+    if not m:
+        raise ValueError(f"无效的夸克分享链接：{share_url}")
+    pwd_id = m.group(1)
+    code = (passcode or "").strip()
+    if not code:
+        parsed = urlparse(share_url)
+        qs = parse_qs(parsed.query)
+        for key in ("pwd", "password", "code"):
+            if qs.get(key):
+                code = qs[key][0].strip()
+                break
+    return pwd_id, code
+
+
+def resolve_quark_category(category: str, media_type: str = "电影") -> Tuple[str, str]:
+    """Return (canonical_quark_folder, relative_local_strm_dir)."""
+    c = (category or "").strip()
+    if c in QUARK_CANONICAL_CATEGORY:
+        canon = QUARK_CANONICAL_CATEGORY[c]
+        return canon, QUARK_CATEGORY_TO_LOCAL[canon]
+    if media_type == "电视剧":
+        return "国产剧", "tv/国产剧"
+    return "外语电影", "movies/外语电影"
+
+
+def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
+    """Infer a sensible Quark /媒体库/<category> folder from a MoviePilot subscription record."""
+    mtype = str(sub.get("type") or "电影").strip()
+    name = str(sub.get("name") or "")
+    if mtype == "电影":
+        if any(k in name for k in ("剧场版", "动画")):
+            return "动画电影"
+        # Simple heuristic: default movies to 外语电影 unless CJK-only title
+        return "华语电影" if re.search(r"[\u4e00-\u9fff]", name) else "外语电影"
+    # TV/Anime
+    desc = str(sub.get("description") or "")
+    if any(k in name or k in desc for k in ("动漫", "番", "动画", "剧场")):
+        return "日番"
+    return "国产剧"
+
+
+def build_openlist_strm_url(openlist_file_path: str) -> str:
+    """Build container-internal OpenList direct 302 URL for a file path like /quark/媒体库/华语电影/foo.mkv."""
+    clean = "/" + openlist_file_path.lstrip("/")
+    encoded = quote(clean, safe="/")
+    return f"{OPENLIST_URL}/d{encoded}"
 
 
 def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional[int]:
@@ -147,6 +287,8 @@ def score_pansou_item(item: Dict[str, Any], cloud_type: str = "115") -> Optional
     if cloud_type == "magnet" and not url.lower().startswith("magnet:"):
         return None
     if cloud_type == "ed2k" and not url.lower().startswith("ed2k://"):
+        return None
+    if cloud_type == "quark" and "pan.quark.cn" not in url:
         return None
 
     upper = note.upper()
@@ -201,17 +343,21 @@ def rank_pansou_results(
         scored.append((score, str(item.get("datetime") or ""), item))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    action_hint = (
-        "transfer_115_share（秒存115，0离线配额）"
-        if cloud_type == "115"
-        else ("submit_115_offline（115离线下载入库Emby）" if cloud_type in ("magnet", "ed2k") else "需用户自行打开转存")
-    )
+    if cloud_type == "115":
+        action_hint = "transfer_115_share（秒存115，0离线配额）"
+    elif cloud_type in ("magnet", "ed2k"):
+        action_hint = "submit_115_offline（115离线下载入库Emby）"
+    elif cloud_type == "quark":
+        action_hint = "transfer_quark_share（秒存夸克SVIP并自动生成STRM入库Emby）"
+    else:
+        action_hint = "需用户自行打开转存"
+
     out = []
     for idx, (score, dt, item) in enumerate(scored[: max(1, min(limit, 20))], start=1):
         title_str = str(item.get("note") or "").strip()
         upper_title = title_str.upper()
         has_archive = any(k in upper_title or k in title_str for k in ARCHIVE_MARKERS)
-        entry = {
+        entry: Dict[str, Any] = {
             "rank": idx,
             "cloud_type": cloud_type,
             "auto_import": cloud_type in AUTO_IMPORT_TYPES,
@@ -224,7 +370,7 @@ def rank_pansou_results(
             "datetime": dt,
         }
         if has_archive:
-            entry["warning"] = "疑似含压缩包(RAR/ZIP/7Z)，需115云解压后Emby才可播放"
+            entry["warning"] = "疑似含压缩包(RAR/ZIP/7Z)，需云解压后Emby才可播放"
         out.append(entry)
     return out
 
@@ -254,7 +400,6 @@ def matches_subscription_candidate(
         if found_years and not any(abs(y - target_y) <= 1 for y in found_years):
             return False
 
-    # Avoid grabbing a single unrelated season when a specific season > 1 is subscribed
     if media_type == "电视剧" and season and int(season) > 1:
         s_num = int(season)
         season_markers = (f"S0{s_num}", f"S{s_num}", f"第{s_num}季", f"第0{s_num}季")
@@ -267,7 +412,6 @@ def matches_subscription_candidate(
 
 
 def parse_mikan_rss(xml_text: str) -> List[Dict[str, Any]]:
-    """Parse Mikanani RSS XML (both /RSS/Search and /RSS/Bangumi) into magnet entries."""
     items: List[Dict[str, Any]] = []
     root = ET.fromstring(xml_text)
     for elem in root.findall("./channel/item"):
@@ -319,7 +463,6 @@ def parse_mikan_rss(xml_text: str) -> List[Dict[str, Any]]:
 
 
 async def fetch_mikan_rss(path_and_query: str) -> Tuple[str, str]:
-    """Fetch Mikanani RSS XML with automatic mirror fallback and strict timeout."""
     last_err: Optional[Exception] = None
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(12.0, connect=6.0),
@@ -394,10 +537,6 @@ class PanSouClient:
                 raw_items = merged.get(t) or []
                 out[t] = rank_pansou_results(raw_items, limit=limit_per_type, cloud_type=t)
             return out
-
-    async def search_115(self, keyword: str, limit: int = 8) -> List[Dict[str, Any]]:
-        res = await self.search_types(keyword, cloud_types=["115"], limit_per_type=limit)
-        return res.get("115") or []
 
 
 class MoviePilotClient:
@@ -509,10 +648,337 @@ class MoviePilotClient:
         )
 
 
+class QuarkClient:
+    BASE = "https://drive-pc.quark.cn"
+
+    def _headers(self) -> Dict[str, str]:
+        cookie = _read_quark_cookie()
+        if not cookie:
+            raise RuntimeError("未配置夸克 Cookie，请在服务器将夸克网页 Cookie 写入 /opt/media/mcp/quark.cookie（权限 600）")
+        h = dict(QUARK_HEADERS_BASE)
+        h["Cookie"] = cookie
+        return h
+
+    async def _list_dir(self, client: httpx.AsyncClient, pdir_fid: str) -> List[Dict[str, Any]]:
+        resp = await client.get(
+            f"{self.BASE}/1/clouddrive/file/sort",
+            headers=self._headers(),
+            params={
+                "pr": "ucpro",
+                "fr": "pc",
+                "uc_param_str": "",
+                "pdir_fid": pdir_fid,
+                "_page": 1,
+                "_size": 100,
+                "_fetch_total": 1,
+                "_fetch_sub_dirs": 0,
+                "_sort": "file_type:asc,updated_at:desc",
+            },
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("code") not in (0, None) and body.get("status") != 200:
+            raise RuntimeError(f"夸克列目录失败：{body.get('message') or body}")
+        return (body.get("data") or {}).get("list") or []
+
+    async def _mkdir(self, client: httpx.AsyncClient, pdir_fid: str, name: str) -> str:
+        resp = await client.post(
+            f"{self.BASE}/1/clouddrive/file",
+            headers=self._headers(),
+            params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+            json={"pdir_fid": pdir_fid, "file_name": name, "dir_path": "", "dir_init_lock": False},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        fid = (body.get("data") or {}).get("fid")
+        if not fid:
+            raise RuntimeError(f"夸克创建目录失败({name})：{body.get('message') or body}")
+        return str(fid)
+
+    async def ensure_dir(self, client: httpx.AsyncClient, full_path: str) -> str:
+        parts = [p for p in full_path.strip("/").split("/") if p]
+        cur_fid = "0"
+        for seg in parts:
+            items = await self._list_dir(client, cur_fid)
+            matched = next(
+                (str(it["fid"]) for it in items if it.get("dir") and str(it.get("file_name") or "") == seg),
+                None,
+            )
+            cur_fid = matched if matched else await self._mkdir(client, cur_fid, seg)
+        return cur_fid
+
+    async def transfer_share(
+        self, share_url: str, category: str = "华语电影", passcode: str = "", media_type: str = "电影"
+    ) -> Dict[str, Any]:
+        pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
+        canon_cat, local_rel = resolve_quark_category(category, media_type=media_type)
+        quark_target_dir = f"/媒体库/{canon_cat}"
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            # 1. Exchange pwd_id for stoken
+            tok_resp = await client.post(
+                f"{self.BASE}/1/clouddrive/share/sharepage/token",
+                headers=self._headers(),
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "uc_param_str": "",
+                    "__dt": random.randint(100, 500),
+                    "__t": int(time.time() * 1000),
+                },
+                json={"pwd_id": pwd_id, "passcode": code},
+            )
+            tok_resp.raise_for_status()
+            tok_body = tok_resp.json()
+            stoken = (tok_body.get("data") or {}).get("stoken")
+            if not stoken:
+                raise RuntimeError(f"夸克分享解析失败（可能已失效或提取码错误）：{tok_body.get('message') or tok_body}")
+
+            # 2. Fetch share root items
+            det_resp = await client.get(
+                f"{self.BASE}/1/clouddrive/share/sharepage/detail",
+                headers=self._headers(),
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "pdir_fid": "0",
+                    "_page": 1,
+                    "_size": 50,
+                },
+            )
+            det_resp.raise_for_status()
+            det_body = det_resp.json()
+            raw_list = (det_body.get("data") or {}).get("list") or []
+            if not raw_list:
+                raise RuntimeError("夸克分享内无文件")
+
+            fid_list: List[str] = []
+            tok_list: List[str] = []
+            saved_names: List[str] = []
+            for it in raw_list:
+                fname = str(it.get("file_name") or "")
+                is_dir = bool(it.get("dir"))
+                ext = Path(fname).suffix.lower()
+                if not is_dir and ext in SKIP_SAVE_EXTS:
+                    continue
+                if it.get("fid") and it.get("share_fid_token"):
+                    fid_list.append(str(it["fid"]))
+                    tok_list.append(str(it["share_fid_token"]))
+                    saved_names.append(fname)
+
+            if not fid_list:
+                raise RuntimeError("夸克分享里没有可播放的视频或目录（仅有压缩包或垃圾文件）")
+
+            # 3. Ensure target folder /媒体库/<canon_cat>
+            to_pdir_fid = await self.ensure_dir(client, quark_target_dir)
+
+            # 4. Save shared files
+            save_resp = await client.post(
+                f"{self.BASE}/1/clouddrive/share/sharepage/save",
+                headers=self._headers(),
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "uc_param_str": "",
+                    "app": "clouddrive",
+                    "__dt": random.randint(1000, 5000),
+                    "__t": int(time.time() * 1000),
+                },
+                json={
+                    "fid_list": fid_list,
+                    "fid_token_list": tok_list,
+                    "to_pdir_fid": to_pdir_fid,
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "pdir_fid": "0",
+                    "scene": "link",
+                },
+            )
+            save_resp.raise_for_status()
+            save_body = save_resp.json()
+            if save_body.get("code") not in (0, None) and save_body.get("status") != 200:
+                raise RuntimeError(f"夸克转存失败：{save_body.get('message') or save_body}")
+
+            task_id = (save_body.get("data") or {}).get("task_id")
+            task_status = "submitted"
+            if task_id:
+                for idx in range(10):
+                    await asyncio.sleep(1.5)
+                    t_resp = await client.get(
+                        f"{self.BASE}/1/clouddrive/task",
+                        headers=self._headers(),
+                        params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": idx},
+                    )
+                    if t_resp.status_code != 200:
+                        continue
+                    t_data = (t_resp.json().get("data") or {})
+                    if t_data.get("status") == 2:
+                        task_status = "finished"
+                        break
+                    if t_data.get("status") == 3:
+                        raise RuntimeError(f"夸克异步转存任务失败：{t_data.get('message') or t_data}")
+
+        return {
+            "saved": True,
+            "task_status": task_status,
+            "quark_dir": quark_target_dir,
+            "local_strm_dir": str(STRM_MEDIA_ROOT / local_rel),
+            "items": saved_names,
+        }
+
+
+class OpenListClient:
+    def __init__(self) -> None:
+        self._token: str = ""
+        self._token_ts: float = 0.0
+
+    async def _ensure_token(self, client: httpx.AsyncClient) -> str:
+        if not OPENLIST_USERNAME or not OPENLIST_PASSWORD:
+            return ""
+        if self._token and (time.time() - self._token_ts) < 12 * 3600:
+            return self._token
+        resp = await client.post(
+            f"{OPENLIST_URL}/api/auth/login",
+            json={"username": OPENLIST_USERNAME, "password": OPENLIST_PASSWORD},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        tok = (body.get("data") or {}).get("token") or ""
+        if tok:
+            self._token = tok
+            self._token_ts = time.time()
+        return self._token
+
+    async def list_fs(self, client: httpx.AsyncClient, path: str, refresh: bool = False) -> List[Dict[str, Any]]:
+        token = await self._ensure_token(client)
+        headers = {"Authorization": token} if token else {}
+        resp = await client.post(
+            f"{OPENLIST_URL}/api/fs/list",
+            headers=headers,
+            json={"path": path, "password": "", "page": 1, "per_page": 0, "refresh": refresh},
+        )
+        if resp.status_code == 401 and OPENLIST_USERNAME and OPENLIST_PASSWORD:
+            self._token = ""
+            token = await self._ensure_token(client)
+            resp = await client.post(
+                f"{OPENLIST_URL}/api/fs/list",
+                headers={"Authorization": token} if token else {},
+                json={"path": path, "password": "", "page": 1, "per_page": 0, "refresh": refresh},
+            )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("code") != 200:
+            raise RuntimeError(f"OpenList 列目录失败({path}): {body.get('message') or body}")
+        return (body.get("data") or {}).get("content") or []
+
+    async def _walk_videos(
+        self, client: httpx.AsyncClient, ol_path: str, rel_parts: List[str], depth: int, out: List[Tuple[str, List[str], int]]
+    ) -> None:
+        if depth > 6:
+            return
+        entries = await self.list_fs(client, ol_path, refresh=(depth <= 1))
+        for item in entries:
+            name = str(item.get("name") or "").strip()
+            if not name or name.startswith("."):
+                continue
+            child_ol = f"{ol_path.rstrip('/')}/{name}"
+            if item.get("is_dir"):
+                await self._walk_videos(client, child_ol, rel_parts + [name], depth + 1, out)
+            else:
+                ext = Path(name).suffix.lower()
+                size = int(item.get("size") or 0)
+                if ext in VIDEO_EXTS and (size == 0 or size >= QUARK_STRM_MIN_BYTES):
+                    out.append((child_ol, rel_parts + [name], size))
+
+    async def sync_quark_strm(self, only_category: str = "") -> Dict[str, Any]:
+        """Scan OpenList /quark/媒体库/<category> and write .strm files into /media/... for Emby."""
+        quark_root = f"{OPENLIST_QUARK_MOUNT}/媒体库"
+        created = 0
+        updated = 0
+        skipped = 0
+        removed = 0
+        errors: List[str] = []
+        active_strms: set[Path] = set()
+        scanned_categories: List[str] = []
+
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            try:
+                top_dirs = await self.list_fs(client, quark_root, refresh=True)
+            except Exception as exc:
+                return {"synced": False, "error": f"无法访问 OpenList {quark_root}（请先在 OpenList 挂载夸克TV驱动到 {OPENLIST_QUARK_MOUNT}）：{exc}"}
+
+            for entry in top_dirs:
+                if not entry.get("is_dir"):
+                    continue
+                cat_name = str(entry.get("name") or "").strip()
+                if only_category and cat_name != only_category:
+                    continue
+                if cat_name not in QUARK_CATEGORY_TO_LOCAL:
+                    continue
+                local_rel = QUARK_CATEGORY_TO_LOCAL[cat_name]
+                local_cat_root = STRM_MEDIA_ROOT / local_rel
+                local_cat_root.mkdir(parents=True, exist_ok=True)
+                scanned_categories.append(cat_name)
+
+                videos: List[Tuple[str, List[str], int]] = []
+                try:
+                    await self._walk_videos(client, f"{quark_root}/{cat_name}", [], 0, videos)
+                except Exception as exc:
+                    errors.append(f"{cat_name}: {exc}")
+                    continue
+
+                for ol_file_path, rel_parts, _size in videos:
+                    strm_rel = Path(*rel_parts).with_suffix(".strm")
+                    strm_path = local_cat_root / strm_rel
+                    strm_path.parent.mkdir(parents=True, exist_ok=True)
+                    url = build_openlist_strm_url(ol_file_path)
+                    active_strms.add(strm_path)
+                    if strm_path.exists():
+                        try:
+                            if strm_path.read_text(encoding="utf-8").strip() == url:
+                                skipped += 1
+                                continue
+                        except Exception:
+                            pass
+                        strm_path.write_text(url + "\n", encoding="utf-8")
+                        updated += 1
+                    else:
+                        strm_path.write_text(url + "\n", encoding="utf-8")
+                        created += 1
+
+                # Prune removed Quark-owned .strm files inside this scanned category (never touch 115 .strm!)
+                quark_prefix = f"{OPENLIST_URL}/d{OPENLIST_QUARK_MOUNT}/"
+                for existing in local_cat_root.rglob("*.strm"):
+                    if existing in active_strms:
+                        continue
+                    try:
+                        content = existing.read_text(encoding="utf-8").strip()
+                        if content.startswith(quark_prefix):
+                            existing.unlink()
+                            removed += 1
+                    except Exception:
+                        pass
+
+        return {
+            "synced": True,
+            "categories": scanned_categories,
+            "created": created,
+            "updated": updated,
+            "unchanged": skipped,
+            "removed": removed,
+            "errors": errors,
+        }
+
+
 pansou_client = PanSouClient()
 mp_client = MoviePilotClient()
+quark_client = QuarkClient()
+openlist_client = OpenListClient()
 mikan_poll_lock = asyncio.Lock()
 mp_sub_poll_lock = asyncio.Lock()
+quark_sync_lock = asyncio.Lock()
 
 
 def _sub_rss_path(sub: Dict[str, Any]) -> str:
@@ -613,13 +1079,15 @@ async def poll_mp_subscriptions_once(
     dry_run: bool = False,
     max_actions: int = MP_SUB_MAX_PER_CYCLE,
 ) -> Dict[str, Any]:
-    """Poll MoviePilot's native subscriptions and fulfill them via PanSou (115 share -> magnet/ed2k offline)."""
+    """3-tier auto-fulfillment for MoviePilot subscriptions: 115 share -> magnet/ed2k -> Quark SVIP."""
     async with mp_sub_poll_lock:
         if not (PANSOU_USERNAME and PANSOU_PASSWORD and MP_API_TOKEN):
             return {"checked": 0, "fulfilled": 0, "skipped": "缺少 PanSou 或 MoviePilot 凭据", "details": []}
 
         state: Dict[str, Any] = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
         sub_records: Dict[str, Any] = state.setdefault("subs", {})
+        quark_enabled = bool(_read_quark_cookie())
+        quark_saved_any = False
 
         mp_subs = await mp_client.list_subscribes()
         details: List[Dict[str, Any]] = []
@@ -653,7 +1121,6 @@ async def poll_mp_subscriptions_once(
             rec["name"] = name
             tried_set = set(rec.get("tried_keys") or [])
 
-            # Avoid repeatedly transferring the same movie (7d) or same TV show (12h) to prevent duplicate grabs
             if rec.get("fulfilled_at", 0):
                 cooldown = 7 * 86400 if mtype == "电影" else 12 * 3600
                 if (now_ts - float(rec["fulfilled_at"])) < cooldown:
@@ -665,32 +1132,30 @@ async def poll_mp_subscriptions_once(
                 continue
 
             query = f"{name} {year}".strip() if (mtype == "电影" and year) else name
+            search_types = ["115", "magnet", "ed2k", "quark"] if quark_enabled else ["115", "magnet", "ed2k"]
             try:
-                grouped = await pansou_client.search_types(
-                    query, cloud_types=["115", "magnet", "ed2k"], limit_per_type=8
-                )
+                grouped = await pansou_client.search_types(query, cloud_types=search_types, limit_per_type=8)
             except Exception as exc:
                 details.append({"id": sub_id, "name": name, "status": "search_error", "error": str(exc)})
                 continue
 
-            # Tier 1: 115 share links (0 offline quota); Tier 2: magnet/ed2k (115 offline)
+            # Tier 1: 115 share -> Tier 2: magnet/ed2k -> Tier 3: Quark SVIP
             candidates: List[Dict[str, Any]] = []
-            for ctype in ("115", "magnet", "ed2k"):
+            for ctype in search_types:
                 for cand in grouped.get(ctype) or []:
                     key = _item_key(ctype, cand["url"])
-                    if key in tried_set:
-                        continue
-                    if cand.get("warning"):
+                    if key in tried_set or cand.get("warning"):
                         continue
                     if matches_subscription_candidate(
                         cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
                     ):
                         candidates.append(cand)
-            # For TV/Anime, prioritize full season/multi-episode packs within the same source tier
+
             if mtype == "电视剧" and len(candidates) > 1:
+                tier_order = {"115": 0, "magnet": 1, "ed2k": 1, "quark": 2}
                 candidates.sort(
                     key=lambda c: (
-                        0 if c["cloud_type"] == "115" else 1,
+                        tier_order.get(c["cloud_type"], 3),
                         0 if any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS) else 1,
                         -int(c.get("score") or 0),
                     )
@@ -716,7 +1181,6 @@ async def poll_mp_subscriptions_once(
 
             action_done = False
             last_err = ""
-            # Try up to 3 top candidates (in case the first 115 share link was cancelled)
             for cand in candidates[:3]:
                 ctype = cand["cloud_type"]
                 key = _item_key(ctype, cand["url"])
@@ -730,18 +1194,10 @@ async def poll_mp_subscriptions_once(
                             rec["last_type"] = "115"
                             fulfilled_count += 1
                             action_done = True
-                            details.append(
-                                {
-                                    "id": sub_id,
-                                    "name": name,
-                                    "status": "transferred_115",
-                                    "title": cand["title"],
-                                    "url": cand["url"],
-                                }
-                            )
+                            details.append({"id": sub_id, "name": name, "status": "transferred_115", "title": cand["title"]})
                             break
                         last_err = str(res.get("msg") or res)
-                    else:
+                    elif ctype in ("magnet", "ed2k"):
                         if not (MP_USERNAME and MP_PASSWORD):
                             last_err = "未配置 MP_USERNAME/MP_PASSWORD，跳过离线"
                             continue
@@ -752,16 +1208,31 @@ async def poll_mp_subscriptions_once(
                             rec["last_type"] = ctype
                             fulfilled_count += 1
                             action_done = True
+                            details.append({"id": sub_id, "name": name, "status": f"offline_{ctype}", "title": cand["title"]})
+                            break
+                        last_err = str(res.get("msg") or res)
+                    elif ctype == "quark" and quark_enabled:
+                        cat = infer_category_from_mp_sub(sub)
+                        res = await quark_client.transfer_share(
+                            cand["url"], category=cat, passcode=cand.get("password", ""), media_type=mtype
+                        )
+                        if res.get("saved"):
+                            rec["fulfilled_at"] = now_ts
+                            rec["last_title"] = cand["title"]
+                            rec["last_type"] = "quark"
+                            fulfilled_count += 1
+                            quark_saved_any = True
+                            action_done = True
                             details.append(
                                 {
                                     "id": sub_id,
                                     "name": name,
-                                    "status": f"offline_{ctype}",
+                                    "status": "transferred_quark",
+                                    "quark_dir": res.get("quark_dir"),
                                     "title": cand["title"],
                                 }
                             )
                             break
-                        last_err = str(res.get("msg") or res)
                 except Exception as exc:
                     last_err = str(exc)
 
@@ -770,13 +1241,34 @@ async def poll_mp_subscriptions_once(
             if not action_done:
                 details.append({"id": sub_id, "name": name, "status": "all_candidates_failed", "error": last_err})
 
-            # Gentle pacing between subscriptions to protect 115 from risk control
             await asyncio.sleep(2)
+
+        if quark_saved_any:
+            try:
+                async with quark_sync_lock:
+                    await openlist_client.sync_quark_strm()
+            except Exception as exc:
+                logger.warning("Post-subscribe Quark STRM sync failed: %s", exc)
 
         state["last_run"] = now_iso
         state["last_summary"] = details[:30]
         _save_json(MP_SUB_STATE_FILE, state)
         return {"checked": len(details), "fulfilled": fulfilled_count, "details": details}
+
+
+async def check_and_organize_pending_once(path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
+    if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
+        return {"triggered": False, "reason": "missing_mp_credentials"}
+    items = await mp_client.list_115_dir(path)
+    if not items:
+        return {"triggered": False, "pending_items": 0}
+    res = await mp_client.trigger_manual_transfer(path)
+    return {
+        "triggered": True,
+        "pending_items": len(items),
+        "sample": [str(it.get("name") or "") for it in items[:5]],
+        "response": res,
+    }
 
 
 async def _mikan_poller_loop() -> None:
@@ -797,30 +1289,10 @@ async def _mp_sub_poller_loop() -> None:
         try:
             result = await poll_mp_subscriptions_once()
             if result.get("checked", 0) > 0:
-                logger.info(
-                    "MP subscribe poll complete: checked=%s fulfilled=%s",
-                    result["checked"],
-                    result["fulfilled"],
-                )
+                logger.info("MP subscribe poll complete: checked=%s fulfilled=%s", result["checked"], result["fulfilled"])
         except Exception as exc:
             logger.exception("MP subscribe poller error: %s", exc)
         await asyncio.sleep(MP_SUB_POLL_MINUTES * 60)
-
-
-async def check_and_organize_pending_once(path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
-    """Trigger P115StrmHelper manual_transfer when offline files are waiting in /待整理."""
-    if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
-        return {"triggered": False, "reason": "missing_mp_credentials"}
-    items = await mp_client.list_115_dir(path)
-    if not items:
-        return {"triggered": False, "pending_items": 0}
-    res = await mp_client.trigger_manual_transfer(path)
-    return {
-        "triggered": True,
-        "pending_items": len(items),
-        "sample": [str(it.get("name") or "") for it in items[:5]],
-        "response": res,
-    }
 
 
 async def _pending_organize_loop() -> None:
@@ -835,16 +1307,37 @@ async def _pending_organize_loop() -> None:
         await asyncio.sleep(ORGANIZE_POLL_MINUTES * 60)
 
 
+async def _quark_strm_loop() -> None:
+    await asyncio.sleep(75)
+    while True:
+        try:
+            async with quark_sync_lock:
+                res = await openlist_client.sync_quark_strm()
+            if res.get("synced") and (res.get("created") or res.get("updated") or res.get("removed")):
+                logger.info(
+                    "Quark STRM sync: created=%s updated=%s removed=%s",
+                    res.get("created"),
+                    res.get("updated"),
+                    res.get("removed"),
+                )
+        except Exception as exc:
+            logger.debug("Quark STRM poll skipped/error: %s", exc)
+        await asyncio.sleep(QUARK_STRM_POLL_MINUTES * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    t_mikan = asyncio.create_task(_mikan_poller_loop())
-    t_mpsub = asyncio.create_task(_mp_sub_poller_loop())
-    t_org = asyncio.create_task(_pending_organize_loop())
+    tasks = [
+        asyncio.create_task(_mikan_poller_loop()),
+        asyncio.create_task(_mp_sub_poller_loop()),
+        asyncio.create_task(_pending_organize_loop()),
+        asyncio.create_task(_quark_strm_loop()),
+    ]
     try:
         yield
     finally:
-        for t in (t_mikan, t_mpsub, t_org):
+        for t in tasks:
             t.cancel()
             try:
                 await t
@@ -857,7 +1350,7 @@ app = FastAPI(title="media-mcp", lifespan=lifespan)
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_pansou_all",
-        "description": "在自建 PanSou (sou.thpvip.com) 进行全源分层搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动过滤枪版预告并按 4K/中字/全集排序。其中 115 可直接 transfer_115_share 秒存入 Emby，magnet/ed2k 可直接 submit_115_offline 离线入 Emby，quark 等其他网盘作为兜底链接供用户自行打开。",
+        "description": "在自建 PanSou (sou.thpvip.com) 进行全源分层搜索：默认同时查 115 分享、磁力(magnet)、电驴(ed2k) 和夸克(quark)，自动过滤枪版预告并对压缩包降权提醒。其中 115 可直接 transfer_115_share 秒存入 Emby，magnet/ed2k 可 submit_115_offline 离线入 Emby，quark 可 transfer_quark_share 秒存夸克 SVIP 并自动生成 STRM 入 Emby。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -874,11 +1367,11 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_pansou_115",
-        "description": "在自建 PanSou 优先搜索 115 网盘分享链接；若 115 无结果且 include_magnet=true，会自动补充 magnet/ed2k 磁力（可直接推 115 离线入库 Emby）。",
+        "description": "在自建 PanSou 优先搜索 115 网盘分享链接；若 115 结果较少且 include_magnet=true，会自动补充 magnet/ed2k 磁力。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "片名或关键词，例如：凡人修仙传、庆余年、星际穿越"},
+                "keyword": {"type": "string", "description": "片名或关键词"},
                 "limit": {"type": "integer", "description": "返回条数（1-20，默认 8）", "default": 8},
                 "include_magnet": {"type": "boolean", "description": "115 结果不足时是否同时返回 magnet/ed2k，默认 true", "default": True},
             },
@@ -898,16 +1391,39 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "submit_115_offline",
-        "description": "提交磁力链接（magnet:?）、电驴（ed2k://）或种子直链到 115 离线下载（保存到 /待整理），完成后由 MoviePilot 自动整理入库 Emby。",
+        "name": "transfer_quark_share",
+        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）直接秒转存到用户的夸克 SVIP 对应分类目录（/媒体库/<分类>），并立刻通过 OpenList 自动生成 .strm 写入 Emby 媒体库，走 302 零服务器带宽直连播放。常规电影/剧集/动漫/纪录片均可使用；注意敏感隐私资源不要用夸克，改用 115 磁力离线。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "links": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "磁力链接或下载链接列表",
+                "share_url": {"type": "string", "description": "夸克分享链接（如 https://pan.quark.cn/s/xxxx）"},
+                "category": {
+                    "type": "string",
+                    "description": "目标分类名，支持：华语电影、外语电影、动画电影、国产剧、欧美剧、亚洲剧、国漫、日番、其他动画、纪录片、综艺、儿童",
+                    "default": "华语电影",
                 },
+                "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
+            },
+            "required": ["share_url"],
+        },
+    },
+    {
+        "name": "sync_quark_strm",
+        "description": "手动扫描 OpenList 挂载的夸克 SVIP `/quark/媒体库` 目录，立即将新增视频生成 .strm 到本地 Emby 分类目录（后台也会每 30 分钟自动同步）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "可选：只同步某一个分类（如 华语电影、国产剧），留空则同步全部", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "submit_115_offline",
+        "description": "提交磁力链接（magnet:?）、电驴（ed2k://）或种子直链到 115 离线下载（默认保存到 /待整理，私密学习资料请传 /媒体库/学习资料）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "links": {"type": "array", "items": {"type": "string"}, "description": "磁力链接或下载链接列表"},
                 "save_path": {"type": "string", "description": "115 保存目录，默认 /待整理", "default": DEFAULT_SAVE_PATH},
             },
             "required": ["links"],
@@ -918,14 +1434,12 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "查看最近提交的 115 离线下载任务状态与进度。",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "description": "查看条数，默认 10", "default": 10},
-            },
+            "properties": {"limit": {"type": "integer", "description": "查看条数，默认 10", "default": 10}},
         },
     },
     {
         "name": "search_mikan_anime",
-        "description": "通过蜜柑计划（Mikanani）官方 RSS 接口搜索动漫最新剧集/合集磁力链接（含大小与字幕组标题），可直接选磁力推给 submit_115_offline，或用 subscribe_mikan_anime 开启自动追更。",
+        "description": "通过蜜柑计划（Mikanani）官方 RSS 接口搜索动漫最新剧集/合集磁力链接（含大小与字幕组标题）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -938,16 +1452,16 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "subscribe_mikan_anime",
-        "description": "订阅蜜柑计划番剧 RSS 自动追更（支持按关键词搜索 RSS 或指定 bangumi_id）：后台每 30 分钟自动巡检新集磁力并推送到 115 离线下载（/待整理），自动去重、自动整理入库 Emby。",
+        "description": "订阅蜜柑计划番剧 RSS 自动追更：后台每 30 分钟自动巡检新集磁力并推送到 115 离线下载（/待整理），自动去重入库 Emby。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "追更关键词（用于 /RSS/Search，例如：葬送的芙莉莲）"},
-                "bangumi_id": {"type": "string", "description": "可选：蜜柑计划数字 bangumi_id（填了则改用 /RSS/Bangumi）"},
+                "keyword": {"type": "string", "description": "追更关键词"},
+                "bangumi_id": {"type": "string", "description": "可选：蜜柑计划数字 bangumi_id"},
                 "subgroup_id": {"type": "string", "description": "可选：配合 bangumi_id 使用的字幕组 ID"},
-                "keyword_filter": {"type": "string", "description": "可选：必须包含的字幕组/画质关键词，如 喵萌 简日 1080p"},
-                "exclude_filter": {"type": "string", "description": "可选：排除关键词，如 繁日 BIG5"},
-                "fetch_now": {"type": "boolean", "description": "订阅后是否立即抓取当前匹配集数推送 115 离线，默认 true", "default": True},
+                "keyword_filter": {"type": "string", "description": "可选：必须包含的关键词"},
+                "exclude_filter": {"type": "string", "description": "可选：排除关键词"},
+                "fetch_now": {"type": "boolean", "description": "是否立即抓取一次，默认 true", "default": True},
             },
             "required": ["keyword"],
         },
@@ -958,11 +1472,7 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "remove", "check_now"],
-                    "description": "list=查看订阅列表，remove=取消指定 sub_id 订阅，check_now=立即巡检推送新集",
-                },
+                "action": {"type": "string", "enum": ["list", "remove", "check_now"]},
                 "sub_id": {"type": "string", "description": "action=remove 时必填，action=check_now 时可选"},
             },
             "required": ["action"],
@@ -970,14 +1480,14 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mp_subscriptions",
-        "description": "接管 MoviePilot 原生订阅列表（包括用户点爱心订阅和「热门媒体订阅」插件自动加入的订阅）：后台每小时自动去 PanSou 查高清 115 分享（优先）或磁力/电驴离线，自动入库 Emby。可通过此工具查看状态、演练匹配或立即执行一次巡检。",
+        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台每小时按 115分享 -> 磁力离线 -> 夸克SVIP 三级兜底自动拉片入库 Emby，并每 15 分钟自动整理 /待整理。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["status", "run_now", "dry_run", "reset_sub", "organize_now"],
-                    "description": "status=查看最近巡检状态，run_now=立即执行一次订阅自动拉片，dry_run=仅试匹配不转存，reset_sub=清除某条订阅的已尝试记录，organize_now=立即触发115待整理目录整理入库Emby",
+                    "description": "status=查状态，run_now=立即巡检拉片，dry_run=试匹配不转存，reset_sub=重置某条订阅记录，organize_now=立即整理115待整理目录",
                 },
                 "sub_id": {"type": "integer", "description": "可选：指定 MoviePilot 订阅 ID"},
             },
@@ -1003,7 +1513,7 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         return {
             "keyword": keyword,
             "summary": {t: len(grouped.get(t, [])) for t in valid_types},
-            "auto_importable_to_115_emby": auto_importable,
+            "auto_importable_to_emby": auto_importable,
             "other_clouds_manual_fallback": other_clouds,
         }
 
@@ -1029,6 +1539,30 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             raise ValueError("share_url 不能为空")
         return await mp_client.transfer_115_share(share_url, pan_path=pan_path)
 
+    if name == "transfer_quark_share":
+        share_url = str(args.get("share_url") or "").strip()
+        category = str(args.get("category") or "华语电影").strip()
+        passcode = str(args.get("passcode") or "").strip()
+        if not share_url:
+            raise ValueError("share_url 不能为空")
+        save_res = await quark_client.transfer_share(share_url, category=category, passcode=passcode)
+        # Trigger immediate OpenList STRM sync for that category so Emby picks it up in ~10s
+        canon_cat, _ = resolve_quark_category(category)
+        try:
+            async with quark_sync_lock:
+                sync_res = await openlist_client.sync_quark_strm(only_category=canon_cat)
+        except Exception as exc:
+            sync_res = {"synced": False, "error": str(exc)}
+        save_res["strm_sync"] = sync_res
+        return save_res
+
+    if name == "sync_quark_strm":
+        cat = str(args.get("category") or "").strip()
+        if cat:
+            cat, _ = resolve_quark_category(cat)
+        async with quark_sync_lock:
+            return await openlist_client.sync_quark_strm(only_category=cat)
+
     if name == "submit_115_offline":
         links = [str(x).strip() for x in (args.get("links") or []) if str(x).strip()]
         save_path = str(args.get("save_path") or DEFAULT_SAVE_PATH).strip()
@@ -1050,12 +1584,7 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         items = parse_mikan_rss(xml_text)
         if flt:
             items = [it for it in items if _matches_filters(it["title"], flt, "")]
-        return {
-            "keyword": keyword,
-            "rss_url": rss_url,
-            "total_matched": len(items),
-            "results": items[:limit],
-        }
+        return {"keyword": keyword, "rss_url": rss_url, "total_matched": len(items), "results": items[:limit]}
 
     if name == "subscribe_mikan_anime":
         keyword = str(args.get("keyword") or "").strip()
@@ -1097,8 +1626,6 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             return {"removed": True, "subscription": removed}
         if action == "check_now":
             return await poll_mikan_once(target_sub_id=sid or None)
-        if action == "organize_now":
-            return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
         raise ValueError(f"不支持的 action: {action}")
 
     if name == "manage_mp_subscriptions":
@@ -1111,6 +1638,7 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
                 "active_mp_subscribes": len(mp_subs),
                 "poll_interval_minutes": MP_SUB_POLL_MINUTES,
                 "max_per_cycle": MP_SUB_MAX_PER_CYCLE,
+                "quark_fallback_enabled": bool(_read_quark_cookie()),
                 "last_run": state.get("last_run"),
                 "last_summary": state.get("last_summary", []),
                 "tracked_subs": len(state.get("subs", {})),
@@ -1151,10 +1679,11 @@ async def health() -> Dict[str, Any]:
     mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
     return {
         "status": "ok",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "pansou_configured": bool(PANSOU_USERNAME and PANSOU_PASSWORD),
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
+        "quark_cookie_configured": bool(_read_quark_cookie()),
         "mikan_subscriptions": len(subs),
         "mp_sub_last_run": mp_state.get("last_run"),
     }
@@ -1190,7 +1719,7 @@ async def mcp_endpoint(
             "result": {
                 "protocolVersion": client_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "media-mcp", "version": "1.3.0"},
+                "serverInfo": {"name": "media-mcp", "version": "1.4.0"},
             },
         }
 

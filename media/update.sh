@@ -24,7 +24,7 @@ backup=$(mktemp -d "$MEDIA_DATA_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 
 compose stop || true
 tar --numeric-owner -czf "$backup/data.tar.gz" -C "$MEDIA_DATA_DIR" \
-  moviepilot/config emby/config mcp strm
+  moviepilot/config emby/config openlist mcp strm
 tar -tzf "$backup/data.tar.gz" >/dev/null
 install -m 600 "$ENV_FILE" "$backup/deployment.env"
 install -m 644 "$OPS_DIR/docker-compose.yml" "$backup/docker-compose.yml"

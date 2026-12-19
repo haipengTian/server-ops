@@ -36,9 +36,9 @@ chmod 700 "$MEDIA_DATA_DIR/backups"
 backup=$(mktemp -d "$MEDIA_DATA_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 
 # 跳过浏览器内核缓存 moviepilot/core，仅备份配置、数据库、MCP 订阅与 .strm 文件
-mkdir -p "$MEDIA_DATA_DIR/mcp"
+mkdir -p "$MEDIA_DATA_DIR/mcp" "$MEDIA_DATA_DIR/openlist"
 tar --numeric-owner -czf "$backup/data.tar.gz" -C "$MEDIA_DATA_DIR" \
-  moviepilot/config emby/config mcp strm
+  moviepilot/config emby/config openlist mcp strm
 tar -tzf "$backup/data.tar.gz" >/dev/null
 
 install -m 600 "$ENV_FILE" "$backup/deployment.env"

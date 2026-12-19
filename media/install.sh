@@ -14,7 +14,7 @@ require_commands ss
 running=$(compose ps --status running -q)
 [[ -z $running ]] || die '已有运行中的 media 容器；安装已取消。更新请用 update.sh'
 
-for port in "$MP_HOST_PORT" "$EMBY_HOST_PORT" "$EMBY_302_HOST_PORT" "$MCP_HOST_PORT"; do
+for port in "$MP_HOST_PORT" "$EMBY_HOST_PORT" "$EMBY_302_HOST_PORT" "$OPENLIST_HOST_PORT" "$MCP_HOST_PORT"; do
   listeners=$(ss -H -ltn "sport = :$port")
   [[ -z $listeners ]] || die "本机端口 $port 已被占用"
 done

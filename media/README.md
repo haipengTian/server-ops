@@ -139,7 +139,26 @@ sudo bash media/setup-nginx.sh
 
 ---
 
-## 6. 日常检查、备份与升级
+## 6. 夸克 SVIP 接入（OpenList 夸克 TV 302 + 自动转存 STRM）
+
+`openlist` 容器运行在 `127.0.0.1:5244`（内网 `http://openlist:5244`），与 Emby 302 反向代理同网互通：
+1. **挂载夸克 TV 驱动（用于 302 零带宽播放）**：
+   - 如需公网管理 OpenList，先给 `list.thpvip.com` 加 A 记录后运行 `sudo bash media/setup-nginx.sh --only list`（或用 SSH 隧道 `-L 15244:127.0.0.1:5244` 访问）；
+   - 查看 OpenList 初始管理员密码：`sudo docker compose --project-directory media --env-file media/.env -p media logs openlist | grep -i password`；
+   - 登录 OpenList 后台 → **存储 → 添加 → 驱动选 `夸克TV`**，挂载路径填 **`/quark`**，保存后按提示扫码授权（并禁用再启用一次以写入 Token）。
+2. **写入夸克 Cookie（用于 Telegram / 订阅自动秒转存夸克分享）**：
+   ```bash
+   sudo install -d -m 700 /opt/media/mcp
+   sudo sh -c 'cat > /opt/media/mcp/quark.cookie' <<'EOF'
+   粘贴你的夸克网页Cookie（pan.quark.cn 任意请求的 Cookie）
+   EOF
+   sudo chmod 600 /opt/media/mcp/quark.cookie
+   ```
+   无需重启容器，立即生效；验证 `curl -s http://127.0.0.1:8089/health` 显示 `"quark_cookie_configured":true`。
+
+---
+
+## 7. 日常检查、备份与升级
 
 ```bash
 sudo bash media/verify.sh

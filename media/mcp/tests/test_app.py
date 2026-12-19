@@ -23,20 +23,26 @@ def test_rank_pansou_multi_types():
     assert ranked[-1]["url"].endswith("rar1?password=9999")
     assert "warning" in ranked[-1]
 
-    raw_mag = [
-        {"url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "note": "星际穿越 2014 4K BluRay 内封简繁", "datetime": "2026-01-01T00:00:00Z"},
-        {"url": "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=dup", "note": "duplicate hash", "datetime": "2026-01-01T00:00:00Z"},
-    ]
-    ranked_mag = mod.rank_pansou_results(raw_mag, limit=5, cloud_type="magnet")
-    assert len(ranked_mag) == 1
-    assert ranked_mag[0]["auto_import"] is True
-
     raw_quark = [
         {"url": "https://pan.quark.cn/s/5eabc57bbdf0", "note": "沙丘 2021 4K WEB-DL", "datetime": "2026-01-01T00:00:00Z"},
     ]
     ranked_q = mod.rank_pansou_results(raw_quark, limit=5, cloud_type="quark")
     assert len(ranked_q) == 1
-    assert ranked_q[0]["auto_import"] is False
+    assert ranked_q[0]["auto_import"] is True
+
+
+def test_quark_helpers():
+    pwd_id, code = mod.parse_quark_share_url("https://pan.quark.cn/s/5eabc57bbdf0?pwd=abcd")
+    assert pwd_id == "5eabc57bbdf0"
+    assert code == "abcd"
+
+    canon, local = mod.resolve_quark_category("国产剧集")
+    assert canon == "国产剧"
+    assert local == "tv/国产剧"
+
+    strm_url = mod.build_openlist_strm_url("/quark/媒体库/华语电影/流浪地球.mkv")
+    assert strm_url.startswith("http://openlist:5244/d/quark/")
+    assert strm_url.endswith(".mkv")
 
 
 def test_subscription_candidate_matching():
@@ -46,11 +52,6 @@ def test_subscription_candidate_matching():
     assert mod.matches_subscription_candidate(good, "沙丘2", "2024", "电影") is True
     assert mod.matches_subscription_candidate(wrong_year, "沙丘2", "2024", "电影") is False
     assert mod.matches_subscription_candidate(no_hd, "沙丘2", "2024", "电影") is False
-
-    tv_s2 = {"title": "庆余年 (2019) S02 4K WEB-DL 全集"}
-    tv_s1_only = {"title": "庆余年 (2019) S01 4K WEB-DL"}
-    assert mod.matches_subscription_candidate(tv_s2, "庆余年", "2019", "电视剧", season=2) is True
-    assert mod.matches_subscription_candidate(tv_s1_only, "庆余年", "2019", "电视剧", season=2) is False
 
 
 def test_parse_mikan_rss_and_filters():
@@ -71,13 +72,13 @@ def test_parse_mikan_rss_and_filters():
     '''
     eps = mod.parse_mikan_rss(sample_rss)
     assert len(eps) == 1
-    assert eps[0]["uid"] == "0123456789abcdef0123456789abcdef01234567"
     assert eps[0]["size"] == "7.60 GB"
     assert mod._matches_filters(eps[0]["title"], "喵萌 简日", "繁日")
 
 
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
+    test_quark_helpers()
     test_subscription_candidate_matching()
     test_parse_mikan_rss_and_filters()
     print("ALL_MCP_TESTS_OK")

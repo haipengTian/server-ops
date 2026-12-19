@@ -13,15 +13,15 @@ use_302=$EMBY_USE_302
 while (($#)); do
   case "$1" in
     --only)
-      (($# >= 2)) || die '--only 需要参数 mp 或 emby'
+      (($# >= 2)) || die '--only 需要参数 mp、emby 或 list'
       case "$2" in
-        mp|emby) target=$2 ;;
-        *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby] [--use-302|--direct-emby]' ;;
+        mp|emby|list) target=$2 ;;
+        *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby|list] [--use-302|--direct-emby]' ;;
       esac
       shift 2 ;;
     --use-302) use_302=true; shift ;;
     --direct-emby) use_302=false; shift ;;
-    *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby] [--use-302|--direct-emby]' ;;
+    *) die '用法：sudo bash media/setup-nginx.sh [--only mp|emby|list] [--use-302|--direct-emby]' ;;
   esac
 done
 
@@ -48,10 +48,21 @@ if [[ $target == all || $target == emby ]]; then
     --email "$CERTBOT_EMAIL"
 fi
 
+if [[ $target == list ]]; then
+  check_openlist_http || die "OpenList 本地未就绪（127.0.0.1:$OPENLIST_HOST_PORT）"
+  bash "$OPS_DIR/../nginx/add-site.sh" \
+    --domain "$OPENLIST_DOMAIN" \
+    --upstream "http://127.0.0.1:$OPENLIST_HOST_PORT" \
+    --email "$CERTBOT_EMAIL"
+fi
+
 printf '\nHTTPS 入口配置完成：\n'
 if [[ $target == all || $target == mp ]]; then
   printf '  MoviePilot：https://%s -> 127.0.0.1:%s\n' "$MP_DOMAIN" "$MP_HOST_PORT"
 fi
 if [[ $target == all || $target == emby ]]; then
   printf '  Emby      ：https://%s -> 127.0.0.1:%s（302 模式：%s）\n' "$EMBY_DOMAIN" "$emby_port" "$use_302"
+fi
+if [[ $target == list ]]; then
+  printf '  OpenList  ：https://%s -> 127.0.0.1:%s\n' "$OPENLIST_DOMAIN" "$OPENLIST_HOST_PORT"
 fi
