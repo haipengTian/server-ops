@@ -359,6 +359,126 @@ def test_quark_inspect_and_manage_helpers():
         assert blocked, f"Expected guardrail to block {bad_path}"
 
 
+def test_seedhub_search_and_detail_parsers():
+    search_html = '''
+    <div class="cover-container">
+      <div class="cover">
+        <a target="_blank" rel="noopener noreferrer" title="星际穿越 Interstellar" class="image" href="/movies/58/"><img src="https://sh1.pcie.pppoe.top/static/pics/p1.jpg" alt="星际穿越 Interstellar" ></a>
+        <ul>
+          <li><h2><a target="_blank" rel="noopener noreferrer" href="/movies/58/" aria-hidden="true" class="header-anchor">#</a> 星际穿越</h2></li>
+          <li>2014 / 电影 / 美国 英国 加拿大 冰岛 / 英语 / 马修·麦康纳 安妮·海瑟薇 </li>
+          <li>类型: <a target="_blank" title="剧情" href="/categories/1/types/7/movies/">剧情</a> / <a target="_blank" title="冒险" href="/categories/1/types/6/movies/">冒险</a> / <a target="_blank" title="科幻" href="/categories/1/types/2/movies/">科幻</a></li>
+          <li>豆瓣评分: <a target="_blank" rel="noopener noreferrer nofollow" href="https://movie.douban.com/subject/1889243/">9.3</a></li>
+        </ul>
+      </div>
+      <div class="cover">
+        <a target="_blank" rel="noopener noreferrer" title="怪奇物语 第五季 Stranger Things" class="image" href="/movies/119254/"><img src="https://sh1.pcie.pppoe.top/static/pics/p2.jpg" alt="怪奇物语 第五季 Stranger Things" ></a>
+        <ul>
+          <li><h2><a target="_blank" rel="noopener noreferrer" href="/movies/119254/" aria-hidden="true" class="header-anchor">#</a> 怪奇物语 第五季</h2></li>
+          <li>2025 / 剧集 / 美国 / 英语 / 薇诺娜·瑞德 大卫·哈伯 </li>
+          <li>类型: <a target="_blank" title="剧情" href="/categories/3/types/33/movies/">剧情</a> / <a target="_blank" title="科幻" href="/categories/3/types/55/movies/">科幻</a></li>
+          <li>豆瓣评分: <a target="_blank" rel="noopener nofollow" href="https://movie.douban.com/subject/1/">9.6</a></li>
+        </ul>
+      </div>
+    </div>
+    '''
+    found = mod.parse_seedhub_search_html(search_html, limit=10)
+    assert len(found) == 2
+    first = found[0]
+    assert first["movie_id"] == "58"
+    assert first["title"] == "星际穿越"
+    assert first["full_title"] == "星际穿越 Interstellar"
+    assert first["year"] == "2014"
+    assert first["media_type"] == "电影"
+    assert first["country"] == "美国 英国 加拿大 冰岛"
+    assert first["language"] == "英语"
+    assert first["cast"] == "马修·麦康纳 安妮·海瑟薇"
+    assert first["genres"] == ["剧情", "冒险", "科幻"]
+    assert first["rating"] == "9.3"
+    assert first["url"].endswith("/movies/58/")
+    assert found[1]["year"] == "2025" and found[1]["media_type"] == "剧集"
+    assert len(mod.parse_seedhub_search_html(search_html, limit=1)) == 1
+
+    detail_html = '''
+    <h1 id="cover"><a href="#cover" aria-hidden="true" class="header-anchor">#</a> 星际穿越 Interstellar</h1>
+    <div class="cover-container">
+      <img src="https://sh1.pcie.pppoe.top/static/pics/p158289000521747901.jpg" alt="星际穿越 Interstellar">
+      <ul>
+        <li>资源更新于: <code style="color: #FF0000;">2026-11-30 01:01</code></li>
+        <li>导演: <a href="#">克里斯托弗·诺兰</a></li>
+        <li>主演: <a href="#">马修·麦康纳</a> / <a href="#">安妮·海瑟薇</a></li>
+        <li>类型: <a title="剧情" href="#">剧情</a> / <a title="科幻" href="#">科幻</a></li>
+        <li>制片国家/地区: <a>美国</a> / <a>英国</a></li>
+        <li>语言: <a>英语</a></li>
+        <li>首播: <a>2014-11-12(中国大陆)</a></li>
+        <li>集数: 1</li>
+        <li>豆瓣评分: <a>9.3</a></li>
+      </ul>
+    </div>
+    <div class="seed-list">
+      <ul class="seeds" style="margin: 30px 0;">
+        <li>
+          <a target="_blank" rel="nofollow" title="Interstellar (2014) IMAX 2160p 4K UHD HDR10 DV Blu-ray REMUX" href="/link_start/?seed_id=786026&amp;movie_title=星际穿越的磁力">Interstellar ...</a> / <code class="size">67.17G</code>
+          <code class="seed-feature">蓝光</code>
+          <code class="seed-feature">4K</code>
+          <span style="float:right; font-weight: 400; color: #aaa;">20天前</span>
+          <span class="create-time" style="display:none;">2026-11-30 01:01</span>
+        </li>
+        <li>
+          <a target="_blank" rel="nofollow" title="Interstellar 2014 BDMV" href="/link_start/?seed_id=786025&amp;movie_title=星际穿越的磁力">Interstellar BDMV</a> / <code class="size">80G</code>
+          <code class="seed-feature">蓝光</code>
+          <span style="float:right; font-weight: 400; color: #aaa;">19天前</span>
+          <span class="create-time" style="display:none;">2026-11-29 01:01</span>
+        </li>
+      </ul>
+    </div>
+    <ul class="pan-links" style="margin: 30px 0;display:none;">
+      <li><a target="_blank" rel="nofollow" title="星际穿越 4K WEB-DL 夸克" class="p-first" data-link="pan.quark.cn:443" href="/link_start/?redirect_to=pan_id_663388&amp;movie_title=x">星际穿越 4K WEB-DL 夸克</a></li>
+      <li><a target="_blank" rel="nofollow" title="星际穿越 1080P 百度" class="p-first" data-link="pan.baidu.com" href="/link_start/?redirect_to=pan_id_868622&amp;movie_title=x">星际穿越 1080P 百度</a></li>
+      <li><a target="_blank" rel="nofollow" title="星际穿越 4K 迅雷" class="p-first" data-link="pan.xunlei.com" href="/link_start/?redirect_to=pan_id_856496&amp;movie_title=x">星际穿越 4K 迅雷</a></li>
+    </ul>
+    '''
+    detail = mod.parse_seedhub_detail_html(detail_html)
+    assert detail["title"] == "星际穿越 Interstellar"
+    assert detail["year"] == "2014"
+    assert detail["media_type"] == "电影"
+    assert detail["rating"] == "9.3"
+    assert detail["genres"] == ["剧情", "科幻"]
+    assert detail["counts"] == {"magnet": 2, "quark": 1, "baidu": 1, "xunlei": 1}
+    assert len(detail["magnets"]) == 2
+    m0 = detail["magnets"][0]
+    assert m0["seed_id"] == "786026"
+    assert m0["size"] == "67.17G"
+    assert m0["features"] == ["蓝光", "4K"]
+    assert m0["updated_at"] == "2026-11-30 01:01"
+    assert m0["link_start"].endswith("seed_id=786026&movie_title=星际穿越的磁力")
+    assert "warning" not in m0
+    assert "warning" in detail["magnets"][1]
+    assert len(detail["pan_links"]) == 3
+    p0 = detail["pan_links"][0]
+    assert p0["pan_type"] == "quark" and p0["pan_id"] == "663388"
+    assert p0["link_start"].endswith("pan_id_663388&movie_title=x")
+
+    # Link-start pages and quality/type helpers
+    magnet_b64 = "bWFnbmV0Oj94dD11cm46YnRpaDozNDE2YWU3NmUxOGMxNWZjMjhlMjgzNTc3MjJhM2QyZjVkNTFjMDVm"
+    magnet_html = f'<script>const data = "{magnet_b64}";</script>'
+    assert mod.parse_seedhub_magnet_link_start(magnet_html) == "magnet:?xt=urn:btih:3416ae76e18c15fc28e28357722a3d2f5d51c05f"
+    assert mod.parse_seedhub_magnet_link_start('<script>var data = "bWFnbmV0Oj94dD11cm46YnRpaDo=";</script>') == "magnet:?xt=urn:btih:"
+    pan_html = '<script>var panLink = "https://pan.quark.cn/s/41716a908f9a";</script>'
+    assert mod.parse_seedhub_pan_link_start(pan_html) == {"url": "https://pan.quark.cn/s/41716a908f9a", "passcode": ""}
+    pan_pwd = '<script>var panLink = "https://pan.baidu.com/s/abc?pwd=1234";</script>'
+    assert mod.parse_seedhub_pan_link_start(pan_pwd)["passcode"] == "1234"
+    assert mod._seedhub_pan_type("pan.quark.cn:443") == "quark"
+    assert mod._seedhub_pan_type("drive.uc.cn") == "uc"
+    assert mod._seedhub_pan_type("pan.xunlei.com") == "xunlei"
+    assert mod._seedhub_quality_ok("Interstellar 2160p 4K HDR", "4k") is True
+    assert mod._seedhub_quality_ok("Interstellar 1080p WEB-DL", "4k") is False
+    assert mod._seedhub_quality_ok("Interstellar 1080p WEB-DL", "1080p") is True
+    assert mod._normalize_seedhub_types(["quark", "ali", "bad"]) == ["quark", "aliyun"]
+    tool_names = {t["name"] for t in mod.TOOLS}
+    assert "search_seedhub" in tool_names
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -373,4 +493,5 @@ if __name__ == "__main__":
     test_disc_image_and_tv_pack_batch_selection()
     test_external_subtitle_scoring_and_decoding()
     test_quark_inspect_and_manage_helpers()
+    test_seedhub_search_and_detail_parsers()
     print("ALL_MCP_TESTS_OK")

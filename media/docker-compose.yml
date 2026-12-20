@@ -120,6 +120,9 @@ services:
       MP_SUB_MAX_PER_CYCLE: "5"
       ORGANIZE_POLL_MINUTES: "15"
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      # SeedHub（Cloudflare 人机验证）专用 Xvfb 虚拟显示浏览器容器；每次验证后缓存 cf_clearance 复用
+      SEEDHUB_BASE_URL: ${SEEDHUB_BASE_URL:-https://www.seedhub.cc}
+      SEEDHUB_BROWSER_URL: ${SEEDHUB_BROWSER_URL:-http://seedhub-browser:4444}
     mem_limit: ${MCP_MEM_LIMIT:-192m}
     cpus: ${MCP_CPUS:-0.5}
     pids_limit: 128
@@ -149,6 +152,32 @@ services:
     mem_limit: ${DANMU_MEM_LIMIT:-256m}
     cpus: ${DANMU_CPUS:-0.5}
     pids_limit: 128
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    networks:
+      - media-net
+
+  # SeedHub 资源搜索专用：只在需要刷新 Cloudflare 人机验证会话时启动一次 Chrome 会话（Xvfb 有头模式，页面内点一次 Turnstile 复选框），
+  # 媒体检索本身走 media-mcp 的 httpx + 缓存的 cf_clearance Cookie，不长期占用浏览器资源。
+  seedhub-browser:
+    image: selenium/standalone-chrome:latest
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    shm_size: 256m
+    environment:
+      SE_START_XVFB: "true"
+      SE_START_VNC: "false"
+      SE_SCREEN_WIDTH: "1280"
+      SE_SCREEN_HEIGHT: "900"
+      SE_SCREEN_DEPTH: "24"
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+      SE_SESSION_TIMEOUT: "120"
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 512
     stop_grace_period: 15s
     logging:
       driver: json-file

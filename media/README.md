@@ -172,3 +172,29 @@ sudo docker compose --project-directory media --env-file media/.env -p media log
 ```
 
 备份保存在 `/opt/media/backups/<时间戳>/`（含 MoviePilot 配置、Emby 配置、`.strm` 目录及 `.env`，跳过浏览器缓存），确认出现 `COMPLETE` 文件即为完整备份。
+
+---
+
+## 8. SeedHub 资源搜索（新增补充源）
+
+`media-mcp` 新增 `search_seedhub` 工具，把 [SeedHub](https://www.seedhub.cc/) 加入常规影视资源搜索的补充来源，可查磁力、夸克、百度、UC、迅雷、阿里网盘分享。
+
+1. **自动处理 Cloudflare 验证**：SeedHub 全站有 Cloudflare 人机验证。`docker-compose.yml` 新增了内网专用容器 `seedhub-browser`（`selenium/standalone-chrome` + Xvfb，无公网端口），只在需要刷新会话时启动一次 Chrome，自动在弹出的验证框上点一次，随后把 `cf_clearance` Cookie 缓存到 `/opt/media/mcp/seedhub_session.json`，后续搜索/详情/链接解析全部走 `media-mcp` 的普通 HTTP 请求，不再占用浏览器。
+2. **资源容器资源上限**：`seedhub-browser` 默认 `mem_limit: 768m`、`cpus: 1`；如果服务器内存紧张，可在 `media/docker-compose.yml` 调整，或停掉该服务（SeedHub 搜索会返回明确的验证失败提示，其他源不受影响）。首次或 `cf_clearance` 过期后的搜索需要通过 Turnstile 验证，可能需要 20-50 秒；同一次会话内后续搜索会直接复用 Cookie。
+3. **AI 使用方式**：在 MoviePilot 智能助手中，常规找片时会让 AI 同时调用 `search_jyhui` / `search_mikan_anime` / `search_public_bt` 和 `search_seedhub`。`search_seedhub` 默认先搜索影片列表，再对第 1 条结果解析磁力和夸克链接（`detail_limit`、`max_links_per_type` 可调）；也可以在拿到 `movie_id` 后单独传 `movie_id` 跳过搜索。
+4. **拿到的链接怎么用**：
+   - 磁力：直接调用 `submit_115_offline` 提交 115 离线；带 `warning` 的是疑似 BDMV/ISO 蓝光原盘，优先避开。
+   - 夸克：先 `inspect_quark_share` 验货，再 `transfer_quark_share` 传标准片名和年份，自动生成 STRM 入库 Emby。
+   - 百度/UC/迅雷/阿里：返回实际分享链接与提取码，供手动转存。
+5. **示例**：
+   ```text
+   search_seedhub(keyword="星际穿越", quality="4k", types=["magnet", "quark"], max_links_per_type=3)
+   search_seedhub(movie_id="58", types=["quark"], quality="4k")
+   ```
+6. **会话刷新与域名切换**：如果 SeedHub 页面失效或 Cookie 过期，`media-mcp` 会自动再次调用 `seedhub-browser` 重新验证。也可以手动删除 `seedhub_session.json` 后重试；如果 SeedHub 更换主域名，在 `media/.env` 中修改 `SEEDHUB_BASE_URL` 即可。
+7. **依赖与验证**：
+   ```bash
+   sudo docker compose --project-directory media --env-file media/.env -p media pull seedhub-browser
+   sudo docker compose --project-directory media --env-file media/.env -p media up -d
+   curl -s http://127.0.0.1:8089/health | jq .seedhub_browser_configured
+   ```

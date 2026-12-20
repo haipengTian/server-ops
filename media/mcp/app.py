@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import gzip
 import hashlib
 import html as html_lib
@@ -33,8 +34,9 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
+SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -43,6 +45,9 @@ PANSOU_PASSWORD = os.environ.get("PANSOU_PASSWORD", "")
 JYHUI_URL = os.environ.get("JYHUI_URL", "https://www.jyhui.net").rstrip("/")
 JYHUI_USERNAME = os.environ.get("JYHUI_USERNAME", "").strip()
 JYHUI_PASSWORD = os.environ.get("JYHUI_PASSWORD", "").strip()
+
+SEEDHUB_BASE_URL = os.environ.get("SEEDHUB_BASE_URL", "https://www.seedhub.cc").rstrip("/")
+SEEDHUB_BROWSER_URL = os.environ.get("SEEDHUB_BROWSER_URL", "").strip().rstrip("/")
 
 MP_URL = os.environ.get("MP_INTERNAL_URL", "http://moviepilot:3000").rstrip("/")
 MP_API_TOKEN = os.environ.get("MP_API_TOKEN", "")
@@ -2554,6 +2559,753 @@ class OpenListClient:
         }
 
 
+def _seedhub_clean_text(raw: str) -> str:
+    text = re.sub(r"<script[\s\S]*?</script>", " ", raw or "", flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html_lib.unescape(text)).strip()
+
+
+def _seedhub_attr(attrs: str, name: str) -> str:
+    m = re.search(rf'\b{re.escape(name)}\s*=\s*"([^"]*)"', attrs or "", flags=re.I)
+    if not m:
+        m = re.search(rf"\b{re.escape(name)}\s*=\s*'([^']*)'", attrs or "", flags=re.I)
+    return html_lib.unescape(m.group(1)).strip() if m else ""
+
+
+def _seedhub_pan_type(data_link: str) -> str:
+    host = (data_link or "").strip().lower().split("/")[0].split(":")[0]
+    if "quark" in host:
+        return "quark"
+    if "baidu" in host:
+        return "baidu"
+    if "xunlei" in host:
+        return "xunlei"
+    if "uc.cn" in host:
+        return "uc"
+    if "ali" in host:
+        return "aliyun"
+    return host or "unknown"
+
+
+def _normalize_seedhub_types(types: Any) -> List[str]:
+    aliases = {
+        "magnet": "magnet",
+        "quark": "quark",
+        "baidu": "baidu",
+        "uc": "uc",
+        "xunlei": "xunlei",
+        "aliyun": "aliyun",
+        "ali": "aliyun",
+        "aliyundrive": "aliyun",
+    }
+    if isinstance(types, str):
+        types = [x for x in re.split(r"[,，\s]+", types.strip()) if x]
+    normalized: List[str] = []
+    for t in types or []:
+        alias = aliases.get(str(t).strip().lower())
+        if alias and alias not in normalized:
+            normalized.append(alias)
+    return normalized or ["magnet", "quark"]
+
+
+def _seedhub_quality_ok(text: str, quality: str) -> bool:
+    q = (quality or "").strip().lower()
+    if not q:
+        return True
+    upper = (text or "").upper()
+    if q == "4k":
+        return "4K" in upper or "2160P" in upper
+    if q == "1080p":
+        return any(k in upper for k in ("1080P", "4K", "2160P"))
+    return True
+
+
+def parse_seedhub_search_html(html_text: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Parse SeedHub search result cards from /s/<keyword>/ HTML."""
+    items: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for block in re.findall(r'<div class="cover">(.*?)</div>', html_text or "", flags=re.S):
+        id_m = re.search(r'href="/movies/(\d+)/?"', block)
+        if not id_m:
+            continue
+        movie_id = id_m.group(1)
+        if movie_id in seen:
+            continue
+        seen.add(movie_id)
+
+        title_m = re.search(r"<h2[^>]*>\s*<a[^>]*>.*?</a>\s*(.*?)</h2>", block, flags=re.S)
+        title = _seedhub_clean_text(title_m.group(1)) if title_m else ""
+        img_a_m = re.search(r'<a\b([^>]*class="image"[^>]*)>', block, flags=re.S)
+        full_title = _seedhub_attr(img_a_m.group(1), "title") if img_a_m else ""
+        if not full_title:
+            alt_m = re.search(r'<img[^>]+alt="([^"]*)"', block, flags=re.S)
+            full_title = html_lib.unescape(alt_m.group(1)).strip() if alt_m else ""
+        if not title:
+            title = full_title
+
+        meta_m = re.search(r"<li>\s*((?:19|20)\d{2}\s*/[^<]*)</li>", block, flags=re.S)
+        meta = _seedhub_clean_text(meta_m.group(1)) if meta_m else ""
+        parts = [p.strip() for p in re.split(r"\s*/\s*", meta) if p.strip()]
+        year = parts[0] if parts and re.fullmatch(r"(?:19|20)\d{2}", parts[0]) else ""
+        media_type = parts[1] if len(parts) > 1 else ""
+        country = parts[2] if len(parts) > 2 else ""
+        language = parts[3] if len(parts) > 3 else ""
+        cast = " / ".join(parts[4:]) if len(parts) > 4 else ""
+
+        genre_m = re.search(r"<li>\s*类型\s*:\s*(.*?)</li>", block, flags=re.S)
+        genre_raw = genre_m.group(1) if genre_m else ""
+        genres = [html_lib.unescape(x).strip() for x in re.findall(r'title="([^"]+)"', genre_raw)]
+        if not genres and genre_raw:
+            genres = [x.strip() for x in _seedhub_clean_text(genre_raw).split("/") if x.strip()]
+
+        rating_m = re.search(r"豆瓣评分\s*:\s*<a[^>]*>(.*?)</a>", block, flags=re.S)
+        rating = _seedhub_clean_text(rating_m.group(1)) if rating_m else ""
+        poster_m = re.search(r'<img[^>]+src="([^"]+)"', block, flags=re.S)
+        poster = html_lib.unescape(poster_m.group(1)).strip() if poster_m else ""
+
+        items.append(
+            {
+                "source": "seedhub",
+                "movie_id": movie_id,
+                "title": title,
+                "full_title": full_title or title,
+                "year": year,
+                "media_type": media_type,
+                "country": country,
+                "language": language,
+                "cast": cast,
+                "genres": genres,
+                "rating": rating,
+                "poster": poster,
+                "url": f"{SEEDHUB_BASE_URL}/movies/{movie_id}/",
+            }
+        )
+        if len(items) >= max(1, limit):
+            break
+    return items
+
+
+def parse_seedhub_detail_html(html_text: str) -> Dict[str, Any]:
+    """Parse a SeedHub movie detail page including magnets and pan share entries."""
+    html_text = html_text or ""
+
+    def li_text(label: str) -> str:
+        m = re.search(rf"<li>\s*{re.escape(label)}\s*:\s*(.*?)</li>", html_text, flags=re.S)
+        return _seedhub_clean_text(m.group(1)) if m else ""
+
+    title_m = re.search(r'<h1[^>]*id="cover"[^>]*>(.*?)</h1>', html_text, flags=re.S)
+    title = _seedhub_clean_text(title_m.group(1)) if title_m else ""
+    title = re.sub(r"^#\s*", "", title).strip()
+
+    updated_at = li_text("资源更新于")
+    director = li_text("导演")
+    cast = li_text("主演")
+    genres = [x.strip() for x in li_text("类型").split("/") if x.strip()]
+    country = li_text("制片国家/地区")
+    language = li_text("语言")
+    premiere = li_text("首播") or li_text("上映日期") or li_text("上映")
+    episodes_raw = li_text("集数")
+    episodes = int(episodes_raw) if episodes_raw.isdigit() else 0
+    media_type = "剧集" if episodes > 1 else ("电影" if episodes == 1 else "")
+    rating = li_text("豆瓣评分")
+    year_m = re.search(r"(?:19|20)\d{2}", premiere)
+    year = year_m.group(0) if year_m else ""
+    poster_m = re.search(r'<div class="cover-container">\s*<img[^>]+src="([^"]+)"', html_text, flags=re.S)
+    poster = html_lib.unescape(poster_m.group(1)).strip() if poster_m else ""
+
+    magnets: List[Dict[str, Any]] = []
+    seeds_m = re.search(r'<ul class="seeds"[^>]*>(.*?)</ul>', html_text, flags=re.S)
+    if seeds_m:
+        for li in re.findall(r"<li>(.*?)</li>", seeds_m.group(1), flags=re.S):
+            a_m = re.search(r"<a\b([^>]*)>(.*?)</a>", li, flags=re.S)
+            if not a_m:
+                continue
+            attrs = a_m.group(1)
+            href = _seedhub_attr(attrs, "href")
+            seed_id_m = re.search(r"[?&]seed_id=(\d+)", href)
+            if not seed_id_m:
+                continue
+            seed_id = seed_id_m.group(1)
+            link_title = _seedhub_attr(attrs, "title") or _seedhub_clean_text(a_m.group(2))
+            size_m = re.search(r'<code class="size">(.*?)</code>', li, flags=re.S)
+            size = _seedhub_clean_text(size_m.group(1)) if size_m else ""
+            features = [
+                _seedhub_clean_text(x)
+                for x in re.findall(r'<code class="seed-feature">(.*?)</code>', li, flags=re.S)
+            ]
+            updated_at_m = re.search(r'<span class="create-time"[^>]*>(.*?)</span>', li, flags=re.S)
+            precise_time = _seedhub_clean_text(updated_at_m.group(1)) if updated_at_m else ""
+            rel_m = re.search(r'<span style="float:right[^"]*">(.*?)</span>', li, flags=re.S)
+            updated = _seedhub_clean_text(rel_m.group(1)) if rel_m else precise_time
+            link_start = href if href.startswith("http") else (
+                f"https:{href}" if href.startswith("//") else f"{SEEDHUB_BASE_URL}{href}"
+            )
+            item: Dict[str, Any] = {
+                "source": "seedhub",
+                "cloud_type": "magnet",
+                "type": "magnet",
+                "seed_id": seed_id,
+                "title": link_title,
+                "size": size,
+                "features": features,
+                "updated": updated,
+                "updated_at": precise_time,
+                "link_start": link_start,
+                "url": None,
+                "magnet": None,
+                "page": "",
+            }
+            if is_disc_image_release(link_title):
+                item["warning"] = "疑似蓝光原盘/BDMV/ISO，不适合 115 STRM 302 播放，请优先选 Remux/WEB-DL/BDRip"
+            magnets.append(item)
+
+    pan_links: List[Dict[str, Any]] = []
+    pan_block_m = re.search(r'<ul class="pan-links"[^>]*>(.*?)</ul>', html_text, flags=re.S)
+    if pan_block_m:
+        for li in re.findall(r"<li>(.*?)</li>", pan_block_m.group(1), flags=re.S):
+            a_m = re.search(r"<a\b([^>]*)>(.*?)</a>", li, flags=re.S)
+            if not a_m:
+                continue
+            attrs = a_m.group(1)
+            href = _seedhub_attr(attrs, "href")
+            pan_id_m = re.search(r"pan_id_(\d+)", href)
+            if not pan_id_m:
+                continue
+            pan_id = pan_id_m.group(1)
+            data_link = _seedhub_attr(attrs, "data-link")
+            pan_type = _seedhub_pan_type(data_link)
+            link_title = _seedhub_attr(attrs, "title") or _seedhub_clean_text(a_m.group(2))
+            link_start = href if href.startswith("http") else (
+                f"https:{href}" if href.startswith("//") else f"{SEEDHUB_BASE_URL}{href}"
+            )
+            pan_links.append(
+                {
+                    "source": "seedhub",
+                    "cloud_type": pan_type,
+                    "type": "pan",
+                    "pan_type": pan_type,
+                    "pan_id": pan_id,
+                    "data_link": data_link,
+                    "title": link_title,
+                    "link_start": link_start,
+                    "url": None,
+                    "passcode": "",
+                    "page": "",
+                }
+            )
+
+    counts: Dict[str, int] = {"magnet": len(magnets)}
+    for p in pan_links:
+        t = str(p.get("pan_type") or "unknown")
+        counts[t] = counts.get(t, 0) + 1
+
+    return {
+        "title": title,
+        "year": year,
+        "media_type": media_type,
+        "updated_at": updated_at,
+        "director": director,
+        "cast": cast,
+        "genres": genres,
+        "country": country,
+        "language": language,
+        "premiere": premiere,
+        "episodes": episodes,
+        "rating": rating,
+        "poster": poster,
+        "magnets": magnets,
+        "pan_links": pan_links,
+        "counts": counts,
+    }
+
+
+def parse_seedhub_magnet_link_start(html_text: str) -> str:
+    """Extract the base64-encoded magnet from SeedHub /link_start/?seed_id= page."""
+    html_text = html_text or ""
+    m = re.search(r'(?:const|let|var)\s+data\s*=\s*"([^"]+)"', html_text)
+    if m:
+        raw = html_lib.unescape(m.group(1)).strip()
+        try:
+            decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "ignore")
+        except Exception:
+            decoded = ""
+        if decoded.startswith("magnet:"):
+            return decoded
+    fallback = re.search(r"(magnet:\?xt=[^\s\"'<>]+)", html_text)
+    return html_lib.unescape(fallback.group(1)) if fallback else ""
+
+
+def parse_seedhub_pan_link_start(html_text: str) -> Dict[str, str]:
+    """Extract pan URL and optional passcode from SeedHub /link_start/?redirect_to=pan_id_ page."""
+    html_text = html_text or ""
+    m = re.search(r'(?:var|let|const)\s+panLink\s*=\s*"([^"]+)"', html_text)
+    url = html_lib.unescape(m.group(1)).strip() if m else ""
+    if not url:
+        fallback = re.search(
+            r"(https?://(?:pan\.quark\.cn|pan\.baidu\.com|drive\.uc\.cn|pan\.xunlei\.com|aliyundrive\.com|alipan\.com)[^\s\"'<>]+)",
+            html_text,
+        )
+        url = html_lib.unescape(fallback.group(1)).strip() if fallback else ""
+    passcode = ""
+    if url:
+        query = parse_qs(urlparse(url).query)
+        passcode = (query.get("pwd") or query.get("password") or [""])[0]
+    return {"url": url, "passcode": passcode}
+
+
+class SeedHubClient:
+    """Search SeedHub and resolve magnet/pan links; reuses a browser-solved CF clearance session."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._cache: Dict[str, Tuple[float, Any]] = {}
+        self._session: Dict[str, Any] = {}
+
+    def _cache_get(self, key: str) -> Optional[Any]:
+        entry = self._cache.get(key)
+        if entry and time.time() < entry[0]:
+            return entry[1]
+        return None
+
+    def _cache_set(self, key: str, value: Any, ttl: int = 300) -> None:
+        if len(self._cache) >= 64:
+            self._cache.clear()
+        self._cache[key] = (time.time() + ttl, value)
+
+    def _load_session(self) -> Dict[str, Any]:
+        if self._session:
+            return self._session
+        raw = _load_json(SEEDHUB_SESSION_FILE, {})
+        if isinstance(raw, dict) and raw.get("cookies"):
+            self._session = raw
+            return raw
+        return {}
+
+    def _save_session(self, data: Dict[str, Any]) -> None:
+        self._session = data
+        _save_json(SEEDHUB_SESSION_FILE, data)
+        try:
+            os.chmod(SEEDHUB_SESSION_FILE, 0o600)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _make_client(session: Dict[str, Any]) -> httpx.AsyncClient:
+        headers = {**BROWSER_HEADERS}
+        ua = str(session.get("user_agent") or "").strip()
+        if ua:
+            headers["User-Agent"] = ua
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        headers["Referer"] = f"{SEEDHUB_BASE_URL}/"
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=15.0),
+            follow_redirects=True,
+            trust_env=False,
+            headers=headers,
+        )
+        for c in session.get("cookies") or []:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            value = c.get("value")
+            if not name or value is None:
+                continue
+            try:
+                client.cookies.set(
+                    name,
+                    str(value),
+                    domain=str(c.get("domain") or ".seedhub.cc").strip(),
+                    path=str(c.get("path") or "/").strip() or "/",
+                )
+            except Exception:
+                pass
+        return client
+
+    @staticmethod
+    def _looks_like_challenge(resp: httpx.Response) -> bool:
+        if (resp.headers.get("cf-mitigated") or "").lower() == "challenge":
+            return True
+        if resp.status_code not in (403, 429, 503):
+            return False
+        low = (resp.text or "")[:8000].lower()
+        return any(
+            marker in low
+            for marker in (
+                "just a moment",
+                "cf-chl",
+                "challenges.cloudflare.com",
+                "正在进行安全验证",
+                "请稍候",
+                "安全验证",
+            )
+        )
+
+    @staticmethod
+    def _is_seedhub_title(title: str) -> bool:
+        low = (title or "").lower()
+        if "seedhub" not in low:
+            return False
+        return not any(marker in low for marker in ("just a moment", "请稍候", "checking your browser", "安全验证"))
+
+    async def _solve_challenge(self) -> Dict[str, Any]:
+        """Open SeedHub in the headful Selenium sidecar, click Turnstile once, and return cookies."""
+        if not SEEDHUB_BROWSER_URL:
+            raise RuntimeError(
+                "SeedHub 被 Cloudflare 人机验证拦截，且未配置 SEEDHUB_BROWSER_URL；"
+                "请启动 media 服务的 seedhub-browser 容器并设置 SEEDHUB_BROWSER_URL=http://seedhub-browser:4444"
+            )
+        base = SEEDHUB_BROWSER_URL
+        wd_timeout = httpx.Timeout(60.0, connect=10.0)
+        async with httpx.AsyncClient(timeout=wd_timeout, trust_env=False) as wd:
+            async def wd_json(method: str, path: str, **kwargs: Any) -> Dict[str, Any]:
+                resp = await wd.request(method, f"{base}{path}", **kwargs)
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"SeedHub 浏览器 WebDriver {method} {path} 失败：HTTP {resp.status_code} {resp.text[:300]}"
+                    )
+                try:
+                    return resp.json()
+                except Exception:
+                    return {}
+
+            sid = ""
+            try:
+                caps = {
+                    "capabilities": {
+                        "alwaysMatch": {
+                            "browserName": "chrome",
+                            "goog:chromeOptions": {
+                                "args": [
+                                    "--window-size=1280,900",
+                                    "--lang=zh-CN",
+                                    "--no-sandbox",
+                                    "--disable-dev-shm-usage",
+                                    "--disable-gpu",
+                                    "--disable-notifications",
+                                    "--disable-blink-features=AutomationControlled",
+                                ],
+                                "excludeSwitches": ["enable-automation"],
+                            },
+                        }
+                    }
+                }
+                data: Dict[str, Any] = {}
+                last_err = ""
+                for attempt in range(4):
+                    try:
+                        resp = await wd.post(f"{base}/session", json=caps)
+                        if resp.status_code in (200, 201):
+                            data = resp.json()
+                            break
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    except Exception as exc:
+                        last_err = f"{type(exc).__name__}: {exc}"
+                    if attempt < 3:
+                        await asyncio.sleep(2)
+                if not data:
+                    raise RuntimeError(f"无法连接 SeedHub 浏览器容器 {base}：{last_err}")
+                value = data.get("value") if isinstance(data.get("value"), dict) else {}
+                sid = str(value.get("sessionId") or data.get("sessionId") or "")
+                if not sid:
+                    raise RuntimeError(f"SeedHub 浏览器未返回 sessionId：{str(data)[:300]}")
+
+                await wd_json("POST", f"/session/{sid}/url", json={"url": f"{SEEDHUB_BASE_URL}/"})
+
+                async def get_title() -> str:
+                    d = await wd_json("GET", f"/session/{sid}/title")
+                    return str(d.get("value") or "")
+
+                async def wait_solved(seconds: float) -> tuple[str, bool]:
+                    deadline = time.monotonic() + seconds
+                    title = ""
+                    while time.monotonic() < deadline:
+                        try:
+                            title = await get_title()
+                        except Exception:
+                            title = ""
+                        if self._is_seedhub_title(title):
+                            return title, True
+                        await asyncio.sleep(1.0)
+                    return title, False
+
+                await asyncio.sleep(6.0)
+                title, solved = await wait_solved(1.0)
+                if not solved:
+                    vp = await wd_json(
+                        "POST",
+                        f"/session/{sid}/execute/sync",
+                        json={"script": "return [window.innerWidth, window.innerHeight];", "args": []},
+                    )
+                    vp_val = vp.get("value") or [1264, 805]
+                    vw = float(vp_val[0]) if isinstance(vp_val, list) and vp_val else 1264.0
+                    # Turnstile 复选框位于居中的 .main-content 左侧；取复选框中心 (content_left + 28, 313)。
+                    # 不同 Linux 字体下纵向会偏移几像素，多点几次覆盖 300~326；点击后 Cloudflare 可能还需数十秒完成校验。
+                    click_x = 52.0 + max(0.0, (vw - 960.0) / 2.0)
+                    for click_y in (313, 313, 313, 308, 318, 303, 323, 313, 313, 313):
+                        if solved:
+                            break
+                        actions = {
+                            "actions": [
+                                {
+                                    "type": "pointer",
+                                    "id": "mouse",
+                                    "parameters": {"pointerType": "mouse"},
+                                    "actions": [
+                                        {
+                                            "type": "pointerMove",
+                                            "duration": 100,
+                                            "origin": "viewport",
+                                            "x": int(click_x),
+                                            "y": int(click_y),
+                                        },
+                                        {"type": "pointerDown", "button": 0},
+                                        {"type": "pause", "duration": 80},
+                                        {"type": "pointerUp", "button": 0},
+                                    ],
+                                }
+                            ]
+                        }
+                        await wd_json("POST", f"/session/{sid}/actions", json=actions)
+                        try:
+                            await wd_json("DELETE", f"/session/{sid}/actions")
+                        except Exception:
+                            pass
+                        await asyncio.sleep(3.0)
+                        title, solved = await wait_solved(2.0)
+                if not solved:
+                    raise RuntimeError(f"SeedHub Cloudflare 人机验证未通过（当前标题：{title!r}）")
+
+                cookies_resp = await wd_json("GET", f"/session/{sid}/cookie")
+                raw_cookies = cookies_resp.get("value") or []
+                cookies: List[Dict[str, Any]] = []
+                for c in raw_cookies:
+                    if not isinstance(c, dict):
+                        continue
+                    item = {
+                        k: c.get(k)
+                        for k in ("name", "value", "path", "domain", "secure", "httpOnly", "sameSite", "expiry")
+                        if c.get(k) is not None
+                    }
+                    if item.get("name"):
+                        cookies.append(item)
+                ua_resp = await wd_json(
+                    "POST",
+                    f"/session/{sid}/execute/sync",
+                    json={"script": "return navigator.userAgent;", "args": []},
+                )
+                ua = str(ua_resp.get("value") or "")
+                if not any(c.get("name") == "cf_clearance" for c in cookies):
+                    logger.warning(
+                        "SeedHub browser solved page but no cf_clearance cookie returned: %s",
+                        [c.get("name") for c in cookies],
+                    )
+                logger.info("SeedHub Cloudflare session refreshed (cookies=%s)", [c.get("name") for c in cookies])
+                return {"cookies": cookies, "user_agent": ua, "saved_at": time.time()}
+            finally:
+                if sid:
+                    try:
+                        await wd.delete(f"{base}/session/{sid}")
+                    except Exception:
+                        pass
+
+    async def _fetch_html(self, path_or_url: str) -> str:
+        url = path_or_url if path_or_url.startswith("http") else f"{SEEDHUB_BASE_URL}{path_or_url}"
+        async with self._lock:
+            for attempt in range(2):
+                session = self._load_session()
+                if not session.get("cookies"):
+                    session = await self._solve_challenge()
+                    self._save_session(session)
+                try:
+                    async with self._make_client(session) as client:
+                        resp = await client.get(url)
+                except httpx.RequestError as exc:
+                    raise RuntimeError(f"SeedHub 请求失败：{exc}") from exc
+                if resp.status_code == 200 and not self._looks_like_challenge(resp):
+                    return resp.text
+                if self._looks_like_challenge(resp) and attempt == 0:
+                    logger.info("SeedHub Cloudflare challenge detected, refreshing browser session...")
+                    self._session = {}
+                    session = await self._solve_challenge()
+                    self._save_session(session)
+                    continue
+                raise RuntimeError(f"SeedHub 请求失败：HTTP {resp.status_code} {url}")
+        raise RuntimeError("SeedHub 请求失败：Cloudflare 验证未能通过")
+
+    async def search(self, keyword: str, year: str = "", limit: int = 10) -> Dict[str, Any]:
+        kw = (keyword or "").strip()
+        if not kw:
+            raise ValueError("keyword 不能为空")
+        cache_key = f"search:{kw}:{year}"
+        cached = self._cache_get(cache_key)
+        if cached is None:
+            search_path = f"/s/{quote(kw, safe='')}/"
+            html_text = await self._fetch_html(search_path)
+            all_items = parse_seedhub_search_html(html_text, limit=100)
+            y = (year or "").strip()
+            if y:
+                filtered = [it for it in all_items if not it.get("year") or it.get("year") == y]
+            else:
+                filtered = all_items
+            cached = {
+                "keyword": kw,
+                "source": "seedhub",
+                "search_url": f"{SEEDHUB_BASE_URL}{search_path}",
+                "total_matches": len(all_items),
+                "results": filtered,
+            }
+            self._cache_set(cache_key, cached, ttl=300)
+        out = dict(cached)
+        out["results"] = list(cached.get("results") or [])[: max(1, min(int(limit or 10), 10))]
+        return out
+
+    async def get_movie_links(
+        self,
+        movie_id: str,
+        types: Any = None,
+        quality: str = "",
+        max_links_per_type: int = 4,
+    ) -> Dict[str, Any]:
+        mid = str(movie_id or "").strip()
+        if not mid.isdigit():
+            raise ValueError("movie_id 必须是数字")
+        types_norm = _normalize_seedhub_types(types)
+        q = (quality or "").strip().lower()
+        cap = max(1, min(int(max_links_per_type or 4), 20))
+        cache_key = f"links:{mid}:{'/'.join(types_norm)}:{q}:{cap}"
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        detail_key = f"detail:{mid}"
+        detail = self._cache_get(detail_key)
+        if detail is None:
+            detail_html = await self._fetch_html(f"/movies/{mid}/")
+            detail = parse_seedhub_detail_html(detail_html)
+            self._cache_set(detail_key, detail, ttl=300)
+
+        detail_url = f"{SEEDHUB_BASE_URL}/movies/{mid}/"
+        errors: List[str] = []
+        magnets_out: List[Dict[str, Any]] = []
+        pans_out: List[Dict[str, Any]] = []
+
+        if "magnet" in types_norm:
+            candidates = [
+                m
+                for m in detail.get("magnets") or []
+                if _seedhub_quality_ok(f"{m.get('title') or ''} {' '.join(m.get('features') or [])}", q)
+            ]
+            candidates.sort(key=lambda m: 1 if m.get("warning") else 0)
+            for m in candidates[:cap]:
+                try:
+                    ls_html = await self._fetch_html(str(m.get("link_start") or ""))
+                    magnet = parse_seedhub_magnet_link_start(ls_html)
+                    if not magnet:
+                        errors.append(f"磁力 seed_id={m.get('seed_id')} 未解析到 magnet 链接")
+                        continue
+                    item = dict(m)
+                    item["url"] = magnet
+                    item["magnet"] = magnet
+                    item["page"] = detail_url
+                    item["auto_import"] = True
+                    item["action_hint"] = "submit_115_offline（SeedHub 磁力，可直接 115 离线；有 warning 时请避开蓝光原盘/ISO）"
+                    magnets_out.append(item)
+                except Exception as exc:
+                    errors.append(f"磁力 seed_id={m.get('seed_id')} 解析失败：{exc}")
+                await asyncio.sleep(0.2)
+
+        for ptype in types_norm:
+            if ptype == "magnet":
+                continue
+            candidates = [
+                p
+                for p in detail.get("pan_links") or []
+                if p.get("pan_type") == ptype and _seedhub_quality_ok(str(p.get("title") or ""), q)
+            ]
+            for p in candidates[:cap]:
+                try:
+                    ls_html = await self._fetch_html(str(p.get("link_start") or ""))
+                    parsed = parse_seedhub_pan_link_start(ls_html)
+                    if not parsed.get("url"):
+                        errors.append(f"{ptype} pan_id={p.get('pan_id')} 未解析到网盘链接")
+                        continue
+                    item = dict(p)
+                    item["url"] = parsed["url"]
+                    item["passcode"] = parsed.get("passcode") or ""
+                    item["page"] = detail_url
+                    item["auto_import"] = ptype == "quark"
+                    item["action_hint"] = (
+                        "inspect_quark_share 验货后 transfer_quark_share（SeedHub 夸克分享）"
+                        if ptype == "quark"
+                        else f"仅提供 {ptype} 网盘分享链接，需在对应网盘手动转存"
+                    )
+                    pans_out.append(item)
+                except Exception as exc:
+                    errors.append(f"{ptype} pan_id={p.get('pan_id')} 解析失败：{exc}")
+                await asyncio.sleep(0.2)
+
+        out = {
+            "source": "seedhub",
+            "movie_id": mid,
+            "title": detail.get("title") or "",
+            "year": detail.get("year") or "",
+            "media_type": detail.get("media_type") or "",
+            "detail_url": detail_url,
+            "metadata": {
+                k: detail.get(k)
+                for k in (
+                    "updated_at",
+                    "director",
+                    "cast",
+                    "genres",
+                    "country",
+                    "language",
+                    "premiere",
+                    "episodes",
+                    "rating",
+                    "poster",
+                )
+            },
+            "counts": detail.get("counts") or {},
+            "types_requested": types_norm,
+            "quality": q,
+            "magnets": magnets_out,
+            "pan_links": pans_out,
+            "errors": errors,
+        }
+        self._cache_set(cache_key, out, ttl=300)
+        return out
+
+    async def search_with_links(
+        self,
+        keyword: str,
+        limit: int = 5,
+        year: str = "",
+        quality: str = "",
+        types: Any = None,
+        resolve_links: bool = True,
+        detail_limit: int = 1,
+        max_links_per_type: int = 4,
+    ) -> Dict[str, Any]:
+        search_res = await self.search(keyword, year=year, limit=limit)
+        out: Dict[str, Any] = {**search_res, "details": [], "errors": []}
+        if resolve_links and search_res.get("results"):
+            for item in search_res["results"][: max(1, min(int(detail_limit or 1), 3))]:
+                try:
+                    out["details"].append(
+                        await self.get_movie_links(
+                            str(item["movie_id"]),
+                            types=types,
+                            quality=quality,
+                            max_links_per_type=max_links_per_type,
+                        )
+                    )
+                except Exception as exc:
+                    out["errors"].append(f"{item.get('title') or item['movie_id']}: {exc}")
+        return out
+
+
+seedhub_client = SeedHubClient()
 pansou_client = PanSouClient()
 jyhui_client = JyhuiClient()
 mp_client = MoviePilotClient()
@@ -3662,7 +4414,7 @@ app = FastAPI(title="media-mcp", lifespan=lifespan)
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_jyhui",
-        "description": "【电影/剧集最高质量首选】在极影会 (jyhui.net) 搜索纯净 PT 级 4K/1080P 电影与剧集磁力（含精确文件大小、画质标签、字幕组名称，无压缩包、无火星文），返回磁力后优先选单文件 Remux/WEB-DL/BDRip（避开带 warning 的 BDMV/ISO 蓝光原盘）并调用 submit_115_offline 秒离入库 Emby。动漫/日剧查不到时改查 search_mikan_anime 或 search_public_bt。",
+        "description": "【电影/剧集最高质量首选】在极影会 (jyhui.net) 搜索纯净 PT 级 4K/1080P 电影与剧集磁力（含精确文件大小、画质标签、字幕组名称，无压缩包、无火星文），返回磁力后优先选单文件 Remux/WEB-DL/BDRip（避开带 warning 的 BDMV/ISO 蓝光原盘）并调用 submit_115_offline 秒离入库 Emby。动漫/日剧查不到时改查 search_mikan_anime 或 search_public_bt。也可同时调用 search_seedhub 补充 SeedHub 的磁力/夸克网盘资源。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3675,8 +4427,32 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "search_seedhub",
+        "description": "【追加影视资源源】在 SeedHub（seedhub.cc）搜索电影/剧集/动漫，返回磁力与网盘（夸克/百度/UC/迅雷/阿里）资源。常规找片时请与 search_jyhui、search_mikan_anime、search_public_bt 一起作为补充源，可找到它们没有的版本或网盘分享。默认会对首条结果解析可直接使用的磁力/夸克链接：磁力直接交 submit_115_offline；夸克分享先 inspect_quark_share 验货再 transfer_quark_share（传标准 title/year）。也可传 movie_id 跳过搜索直接解析该影片。SeedHub 有 Cloudflare 人机验证，首次或会话过期后可能需要 20-50 秒刷新，之后复用缓存。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "片名关键词（中文效果最好，如：星际穿越、怪奇物语）；与 movie_id 二选一"},
+                "movie_id": {"type": "string", "description": "可选：已知 SeedHub 影片 ID（如 58）；提供时跳过搜索直接解析该影片的链接", "default": ""},
+                "limit": {"type": "integer", "description": "搜索返回影片数（1-10，默认 5）", "default": 5},
+                "year": {"type": "string", "description": "可选：4 位年份过滤（如 2026）", "default": ""},
+                "quality": {"type": "string", "enum": ["", "4k", "1080p"], "description": "可选：链接画质过滤（4k 或 1080p）", "default": ""},
+                "types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["magnet", "quark", "baidu", "uc", "xunlei", "aliyun"]},
+                    "description": "要解析的链接类型，默认 ['magnet', 'quark']",
+                    "default": ["magnet", "quark"],
+                },
+                "resolve_links": {"type": "boolean", "description": "是否解析前 detail_limit 条结果的下载链接；false 时只返回影片信息（更快）", "default": True},
+                "detail_limit": {"type": "integer", "description": "自动解析前几条影片的链接（1-3，默认 1）", "default": 1},
+                "max_links_per_type": {"type": "integer", "description": "每种类型最多解析多少条链接（1-20，默认 4）", "default": 4},
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "search_pansou_all",
-        "description": "【仅限学习资料或用户主动指定搜网盘/PanSou时使用】常规电影/剧集/动漫请优先使用 search_jyhui、search_mikan_anime、search_public_bt，不要主动用 PanSou 搜常规影视。用于在自建 PanSou 搜学习资料或冷门 115/夸克网盘分享。",
+        "description": "【仅限学习资料或用户主动指定搜网盘/PanSou时使用】常规电影/剧集/动漫请优先使用 search_jyhui、search_mikan_anime、search_public_bt、search_seedhub，不要主动用 PanSou 搜常规影视。用于在自建 PanSou 搜学习资料或冷门 115/夸克网盘分享。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3697,7 +4473,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_pansou_115",
-        "description": "【仅限学习资料或用户明确指定查 PanSou 115 分享时使用】常规电影/剧集/动漫不要主动调用此工具，改用 search_jyhui / search_mikan_anime / search_public_bt。",
+        "description": "【仅限学习资料或用户明确指定查 PanSou 115 分享时使用】常规电影/剧集/动漫不要主动调用此工具，改用 search_jyhui / search_mikan_anime / search_public_bt / search_seedhub。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3787,7 +4563,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_mikan_anime",
-        "description": "通过蜜柑计划（Mikanani）官方 RSS 接口搜索动漫最新剧集/合集磁力链接（含大小与字幕组标题）。",
+        "description": "通过蜜柑计划（Mikanani）官方 RSS 接口搜索动漫最新剧集/合集磁力链接（含大小与字幕组标题）。也可同时调用 search_seedhub 补充 SeedHub 的动漫磁力/网盘资源。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3844,7 +4620,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_public_bt",
-        "description": "搜索公开 BT 站（动漫花园 DMHY + Nyaa）干净无压缩包的磁力链接（含大小与做种数），无 passkey 与保种考核，可直接配合 submit_115_offline 秒离进 115 入库 Emby，非常适合动漫、日剧、欧美剧与完整合集。",
+        "description": "搜索公开 BT 站（动漫花园 DMHY + Nyaa）干净无压缩包的磁力链接（含大小与做种数），无 passkey 与保种考核，可直接配合 submit_115_offline 秒离进 115 入库 Emby，非常适合动漫、日剧、欧美剧与完整合集。也可同时调用 search_seedhub 补充 SeedHub 的网盘/磁力版本。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3918,6 +4694,36 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             quality=str(args.get("quality") or ""),
             year=str(args.get("year") or ""),
             limit=int(args.get("limit") or 8),
+        )
+
+    if name == "search_seedhub":
+        keyword = str(args.get("keyword") or "").strip()
+        movie_id = str(args.get("movie_id") or "").strip()
+        if not keyword and not movie_id:
+            raise ValueError("keyword 和 movie_id 至少填一个")
+        types = _normalize_seedhub_types(args.get("types"))
+        quality = str(args.get("quality") or "").strip().lower()
+        if quality not in ("", "4k", "1080p"):
+            quality = ""
+        max_links = max(1, min(int(args.get("max_links_per_type") or 4), 20))
+        if movie_id:
+            return await seedhub_client.get_movie_links(
+                movie_id,
+                types=types,
+                quality=quality,
+                max_links_per_type=max_links,
+            )
+        limit = max(1, min(int(args.get("limit") or 5), 10))
+        detail_limit = max(1, min(int(args.get("detail_limit") or 1), 3))
+        return await seedhub_client.search_with_links(
+            keyword,
+            limit=limit,
+            year=str(args.get("year") or "").strip(),
+            quality=quality,
+            types=types,
+            resolve_links=bool(args.get("resolve_links", True)),
+            detail_limit=detail_limit,
+            max_links_per_type=max_links,
         )
 
     if name == "search_pansou_all":
@@ -4234,6 +5040,8 @@ async def health() -> Dict[str, Any]:
         "mp_api_token_configured": bool(MP_API_TOKEN),
         "mp_login_configured": bool(MP_USERNAME and MP_PASSWORD),
         "quark_cookie_configured": bool(_read_quark_cookie()),
+        "seedhub_browser_configured": bool(SEEDHUB_BROWSER_URL),
+        "seedhub_session_cached": bool((_load_json(SEEDHUB_SESSION_FILE, {}) or {}).get("cookies")),
         "emby_refresh_configured": bool(EMBY_API_KEY),
         "danmu_bridge_enabled": bool(DANMU_URL and EMBY_API_KEY),
         "external_subtitle_sync_enabled": bool(EMBY_API_KEY),
