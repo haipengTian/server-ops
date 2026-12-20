@@ -34,7 +34,7 @@ MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -389,6 +389,53 @@ def clean_quark_show_name(raw: str) -> str:
         s,
     ).strip(" ._-+")
     return s or raw.strip()
+
+
+QUARK_JUNK_EXTS = {".doc", ".docx", ".txt", ".jpg", ".jpeg", ".png", ".gif", ".url", ".html", ".htm", ".md", ".pdf", ".epub"}
+QUARK_JUNK_WORDS = ("必看", "防失联", "公众号", "加群", "资源合集", "资源文档", "二维码", "免费领", "易和谐")
+QUARK_SEASON_PREFIX_RE = re.compile(
+    r"(?i)(?:第\s*0*(\d{1,2})\s*[季部]|第([一二三四五六七八九十]{1,2})[季部]|(?<![A-Z0-9])S0*(\d{1,2})(?![A-Z0-9E]))"
+)
+
+
+def is_quark_junk_ad(filename: str) -> bool:
+    """Detect ad/promo/novel files commonly bundled inside Quark shares."""
+    s = (filename or "").strip()
+    if not s:
+        return False
+    ext = Path(s).suffix.lower()
+    if ext in QUARK_JUNK_EXTS:
+        return True
+    return any(w in s for w in QUARK_JUNK_WORDS)
+
+
+def classify_quark_season_name(dir_name: str) -> Optional[str]:
+    """Map Chinese/prefixed season folder names like '恶搞之家：第24季' or '第01季' to 'Season N'."""
+    s = (dir_name or "").strip()
+    if not s or re.fullmatch(r"Season\s+\d{1,2}", s):
+        return None
+    # Skip multi-season ranges like 'S01 ~ S02' or '1-4季'
+    if re.search(r"(?i)(?:S0?\d\s*[-~～]\s*S?0?\d|\d+\s*[-~～至到]\s*\d+\s*季)", s):
+        return None
+    m = QUARK_SEASON_PREFIX_RE.search(s)
+    if not m:
+        return None
+    num = int(m.group(1)) if m.group(1) else (_cn_to_int(m.group(2)) if m.group(2) else int(m.group(3)))
+    if num and 1 <= num <= 99:
+        return f"Season {num}"
+    return None
+
+
+def _validate_quark_media_path(raw_path: str, allow_category_root: bool = True) -> Tuple[str, List[str]]:
+    """Enforce that AI Quark file operations stay strictly inside /媒体库/."""
+    parts = [p for p in str(raw_path or "").replace("\\", "/").strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError("无效的夸克路径")
+    if parts[0] != "媒体库":
+        raise ValueError("安全限制：仅允许操作 /媒体库/ 目录下的影视文件")
+    if not allow_category_root and len(parts) < 3:
+        raise ValueError("安全限制：禁止直接删除或重命名 /媒体库 或顶级分类目录")
+    return "/" + "/".join(parts), parts
 
 
 def normalize_quark_strm_rel_parts(rel_parts: List[str], is_tv_category: bool) -> List[str]:
@@ -1778,6 +1825,208 @@ class QuarkClient:
                 raise RuntimeError(f"夸克目录不存在：{seg} ({full_path})")
             cur_fid = matched
         return cur_fid
+
+    async def inspect_share(self, share_url: str, passcode: str = "") -> Dict[str, Any]:
+        """Verify whether a Quark share link is alive and inspect its real files (detecting nested zips/ads/videos)."""
+        pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            tok_resp = await client.post(
+                f"{self.BASE}/1/clouddrive/share/sharepage/token",
+                headers=self._headers(),
+                params={"pr": "ucpro", "fr": "pc"},
+                json={"pwd_id": pwd_id, "passcode": code},
+            )
+            if tok_resp.status_code in (403, 404):
+                return {"alive": False, "pwd_id": pwd_id, "reason": f"链接已失效或无权限 (HTTP {tok_resp.status_code})"}
+            tok_resp.raise_for_status()
+            tok_body = tok_resp.json()
+            if tok_body.get("code") != 0 or not (tok_body.get("data") or {}).get("stoken"):
+                return {
+                    "alive": False,
+                    "pwd_id": pwd_id,
+                    "reason": str(tok_body.get("message") or "链接失效或提取码错误"),
+                }
+
+            stoken = tok_body["data"]["stoken"]
+            share_title = str(tok_body["data"].get("title") or "").strip()
+            pdir = "0"
+            items = await self._share_detail(client, pwd_id, stoken, pdir)
+            unwrapped: List[str] = []
+            for _ in range(2):
+                if len(items) == 1 and items[0].get("dir"):
+                    unwrapped.append(str(items[0].get("file_name") or ""))
+                    pdir = str(items[0]["fid"])
+                    items = await self._share_detail(client, pwd_id, stoken, pdir)
+                else:
+                    break
+
+            video_count = 0
+            archive_count = 0
+            dir_count = 0
+            junk_count = 0
+            nested_archive_dirs: List[str] = []
+            samples: List[Dict[str, Any]] = []
+            peeked_dirs = 0
+
+            for it in items:
+                fname = str(it.get("file_name") or "").strip()
+                is_dir = bool(it.get("dir"))
+                sz = int(it.get("size") or 0)
+                ext = Path(fname).suffix.lower()
+                if is_dir:
+                    dir_count += 1
+                    entry: Dict[str, Any] = {"type": "dir", "name": fname}
+                    if peeked_dirs < 3:
+                        peeked_dirs += 1
+                        try:
+                            sub = await self._share_detail(client, pwd_id, stoken, str(it["fid"]))
+                            sub_names = [str(s.get("file_name") or "") for s in sub[:6]]
+                            sub_zips = sum(1 for s in sub if not s.get("dir") and Path(str(s.get("file_name") or "")).suffix.lower() in ARCHIVE_EXTS)
+                            sub_vids = sum(1 for s in sub if not s.get("dir") and Path(str(s.get("file_name") or "")).suffix.lower() in VIDEO_EXTS)
+                            entry["inside_count"] = len(sub)
+                            entry["inside_videos"] = sub_vids
+                            entry["inside_archives"] = sub_zips
+                            entry["inside_sample"] = sub_names[:4]
+                            if sub_zips > 0:
+                                archive_count += sub_zips
+                                nested_archive_dirs.append(fname)
+                            video_count += sub_vids
+                        except Exception:
+                            pass
+                    if len(samples) < 15:
+                        samples.append(entry)
+                else:
+                    if ext in VIDEO_EXTS:
+                        video_count += 1
+                    elif ext in ARCHIVE_EXTS:
+                        archive_count += 1
+                    elif is_quark_junk_ad(fname):
+                        junk_count += 1
+                    if len(samples) < 15:
+                        samples.append({"type": "file", "name": fname, "size": _format_size(sz)})
+
+        if not items or (video_count == 0 and archive_count == 0 and dir_count == 0):
+            verdict = "junk_or_empty"
+            advice = "链接为空或仅含广告/文档，请跳过换下一个链接。"
+        elif archive_count > 0 and video_count == 0:
+            verdict = "archives_only"
+            advice = f"内含 {archive_count} 个压缩包（如 {nested_archive_dirs[:3]}），转存时请设置 auto_extract=true 自动云解压，或优先寻找无压缩包链接。"
+        elif archive_count > 0:
+            verdict = "mixed_videos_and_archives"
+            advice = f"含 {video_count} 个直接视频与 {archive_count} 个压缩包，可转存并按需调用 extract_quark_archives 云解压。"
+        else:
+            verdict = "clean_videos"
+            advice = "链接存活且为纯净视频/剧集目录，可直接调用 transfer_quark_share 传入标准中文 title 和 year 秒存入库。"
+
+        return {
+            "alive": True,
+            "pwd_id": pwd_id,
+            "share_title": share_title,
+            "unwrapped_outer": unwrapped,
+            "item_count": len(items),
+            "video_count": video_count,
+            "archive_count": archive_count,
+            "dir_count": dir_count,
+            "junk_ad_count": junk_count,
+            "nested_archive_dirs": nested_archive_dirs,
+            "verdict": verdict,
+            "advice": advice,
+            "samples": samples,
+        }
+
+    async def manage_files(
+        self,
+        action: str,
+        path: str,
+        new_name: str = "",
+        clean_junk: bool = True,
+    ) -> Dict[str, Any]:
+        """Safely list, rename, delete, or normalize season folders inside Quark /媒体库/."""
+        act = (action or "list").strip().lower()
+        if act == "list":
+            clean_path, _ = _validate_quark_media_path(path, allow_category_root=True)
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                dir_fid = await self._resolve_dir_fid(client, clean_path)
+                items = await self._list_dir(client, dir_fid)
+            rows = []
+            for it in items[:80]:
+                fname = str(it.get("file_name") or "")
+                is_dir = bool(it.get("dir"))
+                ext = Path(fname).suffix.lower()
+                rows.append(
+                    {
+                        "type": "dir" if is_dir else "file",
+                        "name": fname,
+                        "size": "" if is_dir else _format_size(int(it.get("size") or 0)),
+                        "is_archive": (not is_dir) and (ext in ARCHIVE_EXTS),
+                        "is_junk": (not is_dir) and is_quark_junk_ad(fname),
+                    }
+                )
+            return {"action": "list", "path": clean_path, "total": len(items), "items": rows}
+
+        if act == "rename":
+            clean_path, _ = _validate_quark_media_path(path, allow_category_root=False)
+            return await self.rename_path(clean_path, new_name)
+
+        if act == "delete":
+            clean_path, parts = _validate_quark_media_path(path, allow_category_root=False)
+            parent_path = "/" + "/".join(parts[:-1])
+            target_name = parts[-1]
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                parent_fid = await self._resolve_dir_fid(client, parent_path)
+                siblings = await self._list_dir(client, parent_fid)
+                target = next((it for it in siblings if str(it.get("file_name") or "") == target_name), None)
+                if not target:
+                    raise RuntimeError(f"夸克路径不存在：{clean_path}")
+                ok = await self._delete_fids(client, [str(target["fid"])])
+            return {"action": "delete", "path": clean_path, "deleted": ok}
+
+        if act == "normalize_seasons":
+            clean_path, _ = _validate_quark_media_path(path, allow_category_root=False)
+            renamed: List[Dict[str, str]] = []
+            deleted_junk: List[str] = []
+            skipped: List[str] = []
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                dir_fid = await self._resolve_dir_fid(client, clean_path)
+                items = await self._list_dir(client, dir_fid)
+                existing_names = {str(it.get("file_name") or "") for it in items}
+                junk_fids: List[str] = []
+                for it in items:
+                    fname = str(it.get("file_name") or "").strip()
+                    fid = str(it.get("fid") or "")
+                    if not fname or not fid:
+                        continue
+                    if it.get("dir"):
+                        std_name = classify_quark_season_name(fname)
+                        if not std_name or std_name == fname:
+                            continue
+                        if std_name in existing_names:
+                            skipped.append(f"{fname} -> {std_name}（目标已存在）")
+                            continue
+                        resp = await client.post(
+                            f"{self.BASE}/1/clouddrive/file/rename",
+                            headers=self._headers(),
+                            params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+                            json={"fid": fid, "file_name": std_name},
+                        )
+                        if resp.status_code == 200 and (resp.json() or {}).get("code") in (0, None):
+                            renamed.append({"from": fname, "to": std_name})
+                            existing_names.add(std_name)
+                        await asyncio.sleep(0.25)
+                    elif clean_junk and is_quark_junk_ad(fname):
+                        junk_fids.append(fid)
+                        deleted_junk.append(fname)
+                if junk_fids:
+                    await self._delete_fids(client, junk_fids)
+            return {
+                "action": "normalize_seasons",
+                "path": clean_path,
+                "renamed": renamed,
+                "deleted_junk": deleted_junk,
+                "skipped": skipped,
+            }
+
+        raise ValueError(f"不支持的 action: {action}（支持 list/rename/delete/normalize_seasons）")
 
     async def _delete_fids(self, client: httpx.AsyncClient, fids: List[str]) -> bool:
         if not fids:
@@ -3619,6 +3868,32 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "inspect_quark_share",
+        "description": "【转存夸克前必先验货】检查夸克网盘分享链接是否存活、实际包含多少个视频/目录/压缩包（自动穿透检查最多 3 个子目录内是否藏有 .zip/.rar 压缩包或广告文件），并给出是否适合转存或需要 auto_extract=true 的明确建议。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "share_url": {"type": "string", "description": "夸克分享链接（如 https://pan.quark.cn/s/xxxx）"},
+                "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
+            },
+            "required": ["share_url"],
+        },
+    },
+    {
+        "name": "manage_quark_files",
+        "description": "安全管理夸克 SVIP `/媒体库/` 目录内的影视文件：支持 list（查看目录与文件体积/压缩包/广告）、rename（重命名火星文片名或季目录）、delete（删广告/重复版本/错链，严禁删除根目录和顶级分类）、normalize_seasons（一键把「第1季/恶搞之家：第24季」批量规范成「Season 1..N」并清理 .doc/.jpg/.txt 广告），修改后自动同步 STRM 刷新 Emby。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "rename", "delete", "normalize_seasons"]},
+                "path": {"type": "string", "description": "夸克路径，必须以 /媒体库/ 开头，如 /媒体库/国漫/斗破苍穹 (2017)"},
+                "new_name": {"type": "string", "description": "action=rename 时必填的新名称", "default": ""},
+                "clean_junk": {"type": "boolean", "description": "action=normalize_seasons 时是否顺手清理广告/文档垃圾文件，默认 true", "default": True},
+            },
+            "required": ["action", "path"],
+        },
+    },
+    {
         "name": "sync_subtitles",
         "description": "为已入库 Emby 的 .strm 电影和剧集自动下载外挂简体中文字幕（.chs.default.srt/.ass）到同目录并刷新 Emby，实现客户端 0 流量秒出中字（后台也会每 20 分钟自动给新入库影片补字幕）。",
         "inputSchema": {
@@ -3856,6 +4131,24 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
     if name == "check_media_pipeline":
         keyword = str(args.get("keyword") or "").strip()
         return await check_media_pipeline(keyword)
+
+    if name == "inspect_quark_share":
+        share_url = str(args.get("share_url") or "").strip()
+        passcode = str(args.get("passcode") or "").strip()
+        if not share_url:
+            raise ValueError("share_url 不能为空")
+        return await quark_client.inspect_share(share_url, passcode=passcode)
+
+    if name == "manage_quark_files":
+        action = str(args.get("action") or "list").strip()
+        path = str(args.get("path") or "").strip()
+        new_name = str(args.get("new_name") or "").strip()
+        clean_junk = bool(args.get("clean_junk", True))
+        res = await quark_client.manage_files(action=action, path=path, new_name=new_name, clean_junk=clean_junk)
+        if action in ("rename", "delete", "normalize_seasons"):
+            async with quark_sync_lock:
+                res["strm_sync"] = await openlist_client.sync_quark_strm()
+        return res
 
     if name == "sync_subtitles":
         keyword = str(args.get("keyword") or "").strip()

@@ -336,6 +336,29 @@ def test_external_subtitle_scoring_and_decoding():
     assert decoded is not None and "中文字幕测试第15句" in decoded
 
 
+def test_quark_inspect_and_manage_helpers():
+    assert mod.is_quark_junk_ad("长期更新.几千T 资源大合集 必须看.doc") is True
+    assert mod.is_quark_junk_ad("重点必看.jpg") is True
+    assert mod.is_quark_junk_ad("Family.Guy.S01E01.1080p.mp4") is False
+
+    assert mod.classify_quark_season_name("恶搞之家：第24季") == "Season 24"
+    assert mod.classify_quark_season_name("第01季") == "Season 1"
+    assert mod.classify_quark_season_name("第一季") == "Season 1"
+    assert mod.classify_quark_season_name("Season 5") is None
+    assert mod.classify_quark_season_name("S01 ~ S02") is None
+
+    clean, parts = mod._validate_quark_media_path("/媒体库/国漫/斗破苍穹 (2017)", allow_category_root=False)
+    assert clean == "/媒体库/国漫/斗破苍穹 (2017)" and len(parts) == 3
+
+    for bad_path, allow_cat in [("/", True), ("/私人资料/test", True), ("/媒体库/../etc", True), ("/媒体库/国漫", False)]:
+        blocked = False
+        try:
+            mod._validate_quark_media_path(bad_path, allow_category_root=allow_cat)
+        except ValueError:
+            blocked = True
+        assert blocked, f"Expected guardrail to block {bad_path}"
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -349,4 +372,5 @@ if __name__ == "__main__":
     test_jyhui_html_parsers()
     test_disc_image_and_tv_pack_batch_selection()
     test_external_subtitle_scoring_and_decoding()
+    test_quark_inspect_and_manage_helpers()
     print("ALL_MCP_TESTS_OK")
