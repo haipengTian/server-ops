@@ -56,6 +56,10 @@ if [[ $target == all || $target == emby ]]; then
     sed -i "/^    location \/ {\$/i\\    location ~ ^/(?:emby/)?api/danmu/ {\\n        proxy_pass http://127.0.0.1:${MCP_HOST_PORT};\\n        proxy_http_version 1.1;\\n        proxy_set_header Host \$host;\\n        proxy_set_header X-Real-IP \$remote_addr;\\n        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\\n        proxy_set_header X-Forwarded-Proto \$scheme;\\n        proxy_read_timeout 45s;\\n    }\\n" "$emby_conf"
     emby_changed=1
   fi
+  if [[ -f $emby_conf ]] && ! grep -q '/Subtitles/' "$emby_conf"; then
+    sed -i "/^    location \/ {\$/i\\    location ~* /Subtitles/ {\\n        proxy_pass http://127.0.0.1:${EMBY_HOST_PORT};\\n        proxy_http_version 1.1;\\n        proxy_set_header Host \$host;\\n        proxy_set_header X-Real-IP \$remote_addr;\\n        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\\n        proxy_set_header X-Forwarded-Proto \$scheme;\\n        proxy_buffering off;\\n        proxy_read_timeout 60s;\\n    }\\n" "$emby_conf"
+    emby_changed=1
+  fi
   if (( emby_changed == 1 )); then
     nginx -t && systemctl reload nginx
   fi

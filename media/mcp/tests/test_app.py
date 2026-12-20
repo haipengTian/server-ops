@@ -280,6 +280,62 @@ def test_disc_image_and_tv_pack_batch_selection():
     assert [p["episode_num"] for p in picked3] == [5]
 
 
+def test_external_subtitle_scoring_and_decoding():
+    # Reject trailer duration & non-feature names; prefer Simplified SRT synced to runtime
+    trailer = {
+        "url": "https://sub.example/t.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 150000,
+        "name": "SPIDER-MAN- BRAND NEW DAY – New Trailer (4K).srt",
+    }
+    good_web = {
+        "url": "https://sub.example/good.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 8668000,
+        "name": "Spider-Man.Brand.New.Day.2026.2160p.WEB-DL.zh-CN.srt",
+    }
+    cam_sub = {
+        "url": "https://sub.example/cam.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 8677000,
+        "name": "Spider-Man.Brand.New.Day.2026.1080p.TELESYNC.x264.zh-CN.srt",
+    }
+    assert mod.score_xunlei_subtitle(trailer, runtime_sec=8700) is None
+    sc_web = mod.score_xunlei_subtitle(good_web, runtime_sec=8700)
+    sc_cam = mod.score_xunlei_subtitle(cam_sub, runtime_sec=8700)
+    assert sc_web is not None and sc_cam is not None and sc_web > sc_cam
+
+    # Episode mismatch rejected, exact match boosted
+    wrong_ep = {
+        "url": "https://sub.example/ep2.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 3600000,
+        "name": "Game.of.Thrones.S01E02.1080p.BluRay.chs.srt",
+    }
+    right_ep = {
+        "url": "https://sub.example/ep1.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 3625000,
+        "name": "Game.of.Thrones.S01E01.1080p.BluRay.chs.YYeTs.srt",
+    }
+    assert mod.score_xunlei_subtitle(wrong_ep, runtime_sec=3620, media_type="Episode", season=1, episode=1) is None
+    assert mod.score_xunlei_subtitle(right_ep, runtime_sec=3620, media_type="Episode", season=1, episode=1) > 100
+
+    # Subtitle decoding: rejects HTML and tiny files, decodes GB18030 SRT to UTF-8
+    assert mod.decode_subtitle_bytes(b"<html>404 Not Found</html>", "srt") is None
+    srt_sample = "\n\n".join(
+        f"{i}\n00:00:{i:02d},000 --> 00:00:{i+1:02d},000\n中文字幕测试第{i}句"
+        for i in range(1, 16)
+    )
+    decoded = mod.decode_subtitle_bytes(srt_sample.encode("gb18030"), "srt")
+    assert decoded is not None and "中文字幕测试第15句" in decoded
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -292,4 +348,5 @@ if __name__ == "__main__":
     test_strict_pansou_filters_and_public_bt_rss()
     test_jyhui_html_parsers()
     test_disc_image_and_tv_pack_batch_selection()
+    test_external_subtitle_scoring_and_decoding()
     print("ALL_MCP_TESTS_OK")

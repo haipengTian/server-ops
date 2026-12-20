@@ -32,8 +32,9 @@ SUBS_FILE = DATA_DIR / "mikan_subs.json"
 SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
+SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -75,6 +76,9 @@ MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
 MP_SUB_POLL_MINUTES = max(10, int(os.environ.get("MP_SUB_POLL_MINUTES", "60")))
 MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "5")))
 ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
+SUBTITLE_POLL_MINUTES = max(5, int(os.environ.get("SUBTITLE_POLL_MINUTES", "20")))
+SUBTITLE_MAX_PER_CYCLE = max(1, int(os.environ.get("SUBTITLE_MAX_PER_CYCLE", "40")))
+XUNLEI_SUB_API = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
 MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
 
 BROWSER_HEADERS = {
@@ -2311,6 +2315,334 @@ openlist_client = OpenListClient()
 mikan_poll_lock = asyncio.Lock()
 mp_sub_poll_lock = asyncio.Lock()
 quark_sync_lock = asyncio.Lock()
+subtitle_sync_lock = asyncio.Lock()
+
+
+SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+SUBTITLE_ZH_MARKERS = (".zh", ".chs", ".cht", ".chi", ".zho", ".cn", "简", "繁", "中字", "中文")
+SUBTITLE_CAM_RE = re.compile(r"(?i)(?:TELESYNC|TELECINE|HDCAM|(?<![A-Z])(?:CAM|TS|TC)(?![A-Z])|枪版|抢先)")
+SUBTITLE_SE_RE = re.compile(r"(?i)S0*(\d{1,2})\s*[._ -]*E0*(\d{1,3})")
+
+
+def has_local_chinese_subtitle(strm_path: Path) -> Optional[Path]:
+    """Return an existing sibling external Chinese subtitle path for strm_path if present."""
+    parent = strm_path.parent
+    if not parent.exists():
+        return None
+    stem_low = strm_path.stem.lower()
+    for p in parent.iterdir():
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in SUBTITLE_EXTS:
+            continue
+        name_low = p.name.lower()
+        if not name_low.startswith(stem_low):
+            continue
+        rest = name_low[len(stem_low) :]
+        if any(m in rest for m in SUBTITLE_ZH_MARKERS):
+            return p
+    return None
+
+
+def decode_subtitle_bytes(raw: bytes, ext: str = "srt") -> Optional[str]:
+    """Decode raw subtitle bytes into clean UTF-8 text and verify real subtitle structure."""
+    if not raw or len(raw) < 400:
+        return None
+    head_low = raw[:300].lower()
+    if b"<html" in head_low or b"<!doctype" in head_low:
+        return None
+    text = ""
+    for enc in ("utf-8-sig", "utf-16", "gb18030", "big5", "utf-8"):
+        try:
+            text = raw.decode(enc)
+            break
+        except Exception:
+            continue
+    if not text:
+        text = raw.decode("utf-8", errors="ignore")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(text) < 300:
+        return None
+    ext_low = (ext or "srt").lower().lstrip(".")
+    if ext_low in ("srt", "vtt"):
+        if text.count("-->") < 10:
+            return None
+    elif ext_low in ("ass", "ssa"):
+        if "[Events]" not in text or text.count("Dialogue:") < 10:
+            return None
+    return text + "\n"
+
+
+def score_xunlei_subtitle(
+    row: Dict[str, Any],
+    runtime_sec: int = 0,
+    media_type: str = "Movie",
+    season: int = 0,
+    episode: int = 0,
+) -> Optional[int]:
+    """Rank Xunlei public subtitle candidates by Chinese language, runtime sync, and clean format."""
+    url = str(row.get("url") or "").strip()
+    ext = str(row.get("ext") or "").strip().lower().lstrip(".")
+    name = str(row.get("name") or "").strip()
+    if not url or ext not in ("srt", "ass", "vtt"):
+        return None
+    if is_non_feature_media(name):
+        return None
+
+    langs = [str(x) for x in (row.get("languages") or [])]
+    lang_joined = " ".join(langs)
+    low = name.lower()
+    is_simp = ("简体" in lang_joined) or any(k in low for k in ("chs", "zh-cn", "zh_cn", "zh-hans", "简体", "简中", "简英", "简繁"))
+    is_trad = ("繁体" in lang_joined) or any(k in low for k in ("cht", "zh-tw", "zh-hant", "big5", "繁体", "繁中"))
+    is_zh = is_simp or is_trad or ("中文" in lang_joined) or ("双语" in lang_joined) or any(k in low for k in ("chi", "chn", "中文", "中字", "中英", "双语"))
+    if not is_zh:
+        return None
+
+    # For episodes, reject explicit mismatched SxxEyy tags
+    ep_bonus = 0
+    if media_type == "Episode" and season > 0 and episode > 0:
+        se_matches = SUBTITLE_SE_RE.findall(name)
+        if se_matches:
+            if any(int(s) == season and int(e) == episode for s, e in se_matches):
+                ep_bonus = 30
+            else:
+                return None
+
+    dur_ms = int(row.get("duration") or 0)
+    dur_bonus = 0
+    if runtime_sec >= 120 and dur_ms > 0:
+        sub_sec = dur_ms / 1000.0
+        if sub_sec < runtime_sec * 0.55 or sub_sec > runtime_sec * 1.45:
+            return None
+        diff = abs(sub_sec - runtime_sec)
+        if diff <= 90:
+            dur_bonus = 45
+        elif diff <= 240:
+            dur_bonus = 25
+        elif diff <= 480:
+            dur_bonus = 10
+
+    score = ep_bonus + dur_bonus
+    if is_simp:
+        score += 35
+    elif is_trad:
+        score += 15
+    else:
+        score += 10
+
+    if ext == "srt":
+        score += 18
+    elif ext == "vtt":
+        score += 16
+    else:
+        score += 8
+
+    upper = name.upper()
+    if any(k in upper for k in ("WEB-DL", "WEBDL", "BLURAY", "BDRIP", "REMUX")):
+        score += 15
+    elif "HDTV" in upper:
+        score += 5
+    if SUBTITLE_CAM_RE.search(name):
+        score -= 45
+    if any(k in low for k in ("简英", "中英", "双语", "yyets", "人人")):
+        score += 8
+    return score
+
+
+async def _fetch_xunlei_candidates(client: httpx.AsyncClient, query: str) -> List[Dict[str, Any]]:
+    q = re.sub(r"[:：/\\*?\"<>|]+", " ", (query or "").strip())
+    q = re.sub(r"\s+", " ", q).strip()
+    if not q:
+        return []
+    resp = await client.get(XUNLEI_SUB_API, params={"name": q}, headers=BROWSER_HEADERS)
+    resp.raise_for_status()
+    body = resp.json()
+    return [r for r in (body.get("data") or []) if isinstance(r, dict) and r.get("url")]
+
+
+async def sync_external_subtitles_once(
+    keyword: str = "",
+    max_items: int = SUBTITLE_MAX_PER_CYCLE,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Download external Simplified Chinese subtitles (.chs.default.srt/ass) alongside .strm files for instant playback."""
+    async with subtitle_sync_lock:
+        if not EMBY_API_KEY:
+            return {"synced": False, "error": "未配置 EMBY_API_KEY"}
+        cap = max(1, min(int(max_items or SUBTITLE_MAX_PER_CYCLE), 120))
+        kw_norm = _norm_text(keyword)
+        state: Dict[str, Any] = _load_json(SUBTITLE_STATE_FILE, {"done": {}, "misses": {}, "last_run": None})
+        done_map: Dict[str, Any] = state.setdefault("done", {})
+        miss_map: Dict[str, Any] = state.setdefault("misses", {})
+        now_ts = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        downloaded: List[Dict[str, Any]] = []
+        skipped_existing = 0
+        skipped_cooldown = 0
+        misses: List[str] = []
+        errors: List[str] = []
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=6.0), follow_redirects=True) as client:
+            # 1. Get Emby user ID
+            u_resp = await client.get(f"{EMBY_URL}/emby/Users", headers={"X-Emby-Token": EMBY_API_KEY})
+            u_resp.raise_for_status()
+            users = u_resp.json() or []
+            if not users:
+                return {"synced": False, "error": "Emby 无可用用户"}
+            uid = str(users[0].get("Id") or "")
+
+            # 2. Build Series OriginalTitle lookup so foreign TV episodes query English titles cleanly
+            s_resp = await client.get(
+                f"{EMBY_URL}/emby/Users/{uid}/Items",
+                headers={"X-Emby-Token": EMBY_API_KEY},
+                params={"Recursive": "true", "IncludeItemTypes": "Series", "Fields": "OriginalTitle,ProductionYear"},
+            )
+            series_orig: Dict[str, str] = {}
+            if s_resp.status_code == 200:
+                for sr in (s_resp.json() or {}).get("Items") or []:
+                    sid = str(sr.get("Id") or "")
+                    ot = str(sr.get("OriginalTitle") or sr.get("Name") or "").strip()
+                    if sid and ot:
+                        series_orig[sid] = ot
+
+            # 3. Fetch newest Movies & Episodes
+            it_resp = await client.get(
+                f"{EMBY_URL}/emby/Users/{uid}/Items",
+                headers={"X-Emby-Token": EMBY_API_KEY},
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Movie,Episode",
+                    "SortBy": "DateCreated",
+                    "SortOrder": "Descending",
+                    "Fields": "Path,OriginalTitle,ProductionYear,RunTimeTicks,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,MediaSources",
+                },
+            )
+            it_resp.raise_for_status()
+            items = (it_resp.json() or {}).get("Items") or []
+
+            processed = 0
+            for it in items:
+                if processed >= cap:
+                    break
+                raw_path = str(it.get("Path") or "").strip()
+                if not raw_path.lower().endswith(".strm") or "/study/" in raw_path.replace("\\", "/"):
+                    continue
+                item_id = str(it.get("Id") or "")
+                mtype = str(it.get("Type") or "Movie")
+                name = str(it.get("Name") or "").strip()
+                orig = str(it.get("OriginalTitle") or "").strip()
+                series_name = str(it.get("SeriesName") or "").strip()
+                series_id = str(it.get("SeriesId") or "")
+                year = str(it.get("ProductionYear") or "").strip()
+                season_num = int(it.get("ParentIndexNumber") or 0)
+                ep_num = int(it.get("IndexNumber") or 0)
+
+                display_name = f"{series_name} S{season_num:02d}E{ep_num:02d}" if mtype == "Episode" else f"{name} ({year})"
+                if kw_norm and kw_norm not in _norm_text(f"{name} {orig} {series_name} {series_orig.get(series_id, '')}"):
+                    continue
+
+                strm_path = Path(raw_path)
+                if not strm_path.exists():
+                    continue
+
+                if not force:
+                    if has_local_chinese_subtitle(strm_path):
+                        skipped_existing += 1
+                        continue
+                    last_miss = float(miss_map.get(item_id) or 0)
+                    if last_miss and (now_ts - last_miss) < 72 * 3600:
+                        skipped_cooldown += 1
+                        continue
+
+                processed += 1
+                runtime_sec = int((it.get("RunTimeTicks") or 0) / 10_000_000)
+
+                queries: List[str] = []
+                if mtype == "Episode":
+                    s_ot = series_orig.get(series_id) or series_name
+                    if s_ot and season_num > 0 and ep_num > 0:
+                        queries.append(f"{s_ot} S{season_num:02d}E{ep_num:02d}")
+                    if series_name and series_name != s_ot and season_num > 0 and ep_num > 0:
+                        queries.append(f"{series_name} S{season_num:02d}E{ep_num:02d}")
+                else:
+                    if orig:
+                        queries.append(f"{orig} {year}".strip())
+                    if name and name != orig:
+                        queries.append(f"{name} {year}".strip())
+
+                scored: List[Tuple[int, Dict[str, Any]]] = []
+                seen_urls: set[str] = set()
+                for q in queries:
+                    try:
+                        rows = await _fetch_xunlei_candidates(client, q)
+                        for row in rows:
+                            u = str(row.get("url") or "").strip()
+                            if not u or u in seen_urls:
+                                continue
+                            sc = score_xunlei_subtitle(
+                                row, runtime_sec=runtime_sec, media_type=mtype, season=season_num, episode=ep_num
+                            )
+                            if sc is not None:
+                                seen_urls.add(u)
+                                scored.append((sc, row))
+                    except Exception as exc:
+                        errors.append(f"{display_name}: {exc}")
+                    await asyncio.sleep(0.3)
+                    if scored and max(s for s, _ in scored) >= 85:
+                        break
+
+                scored.sort(key=lambda x: x[0], reverse=True)
+                saved_file = ""
+                for _sc, cand in scored[:3]:
+                    ext = str(cand.get("ext") or "srt").strip().lower().lstrip(".")
+                    if ext not in ("srt", "ass", "vtt"):
+                        ext = "srt"
+                    try:
+                        dl = await client.get(str(cand["url"]), headers=BROWSER_HEADERS)
+                        dl.raise_for_status()
+                        clean_text = decode_subtitle_bytes(dl.content, ext=ext)
+                        if not clean_text:
+                            continue
+                        target_path = strm_path.with_name(f"{strm_path.stem}.zh.简体.default.{ext}")
+                        target_path.write_text(clean_text, encoding="utf-8")
+                        saved_file = target_path.name
+                        done_map[item_id] = {
+                            "title": display_name,
+                            "file": saved_file,
+                            "source_name": cand.get("name", ""),
+                            "at": now_iso,
+                        }
+                        miss_map.pop(item_id, None)
+                        downloaded.append({"title": display_name, "file": saved_file, "source": cand.get("name", "")})
+                        break
+                    except Exception:
+                        continue
+
+                if not saved_file:
+                    miss_map[item_id] = now_ts
+                    misses.append(display_name)
+
+        emby_refreshed = False
+        if downloaded:
+            try:
+                emby_refreshed = await emby_client.refresh_library()
+            except Exception as exc:
+                errors.append(f"emby_refresh: {exc}")
+
+        state["last_run"] = now_iso
+        _save_json(SUBTITLE_STATE_FILE, state)
+        return {
+            "synced": True,
+            "downloaded": len(downloaded),
+            "skipped_existing": skipped_existing,
+            "skipped_cooldown": skipped_cooldown,
+            "missed": len(misses),
+            "emby_refreshed": emby_refreshed,
+            "samples": downloaded[:15],
+            "miss_samples": misses[:10],
+            "errors": errors[:10],
+        }
 
 
 def _sub_rss_path(sub: Dict[str, Any]) -> str:
@@ -3037,6 +3369,24 @@ async def _quark_strm_loop() -> None:
         await asyncio.sleep(QUARK_STRM_POLL_MINUTES * 60)
 
 
+async def _subtitle_sync_loop() -> None:
+    await asyncio.sleep(30)
+    while True:
+        try:
+            res = await sync_external_subtitles_once()
+            if res.get("downloaded") or res.get("missed"):
+                logger.info(
+                    "External subtitle sync: downloaded=%s missed=%s skipped=%s refreshed=%s",
+                    res.get("downloaded"),
+                    res.get("missed"),
+                    res.get("skipped_existing"),
+                    res.get("emby_refreshed"),
+                )
+        except Exception as exc:
+            logger.debug("External subtitle loop error: %s", exc)
+        await asyncio.sleep(SUBTITLE_POLL_MINUTES * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -3045,6 +3395,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_mp_sub_poller_loop()),
         asyncio.create_task(_pending_organize_loop()),
         asyncio.create_task(_quark_strm_loop()),
+        asyncio.create_task(_subtitle_sync_loop()),
     ]
     try:
         yield
@@ -3265,6 +3616,18 @@ TOOLS: List[Dict[str, Any]] = [
                 "keyword": {"type": "string", "description": "片名或关键词，例如：名侦探柯南、星际穿越、青之芦苇"},
             },
             "required": ["keyword"],
+        },
+    },
+    {
+        "name": "sync_subtitles",
+        "description": "为已入库 Emby 的 .strm 电影和剧集自动下载外挂简体中文字幕（.chs.default.srt/.ass）到同目录并刷新 Emby，实现客户端 0 流量秒出中字（后台也会每 20 分钟自动给新入库影片补字幕）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "可选：只给指定片名补字幕（如 蜘蛛侠、权力的游戏），留空则扫描全库缺失字幕的影片", "default": ""},
+                "max_items": {"type": "integer", "description": "本次最多处理条数（1-120，默认 40）", "default": 40},
+                "force": {"type": "boolean", "description": "是否强制重新下载覆盖，默认 false", "default": False},
+            },
         },
     },
 ]
@@ -3494,6 +3857,12 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         keyword = str(args.get("keyword") or "").strip()
         return await check_media_pipeline(keyword)
 
+    if name == "sync_subtitles":
+        keyword = str(args.get("keyword") or "").strip()
+        max_items = int(args.get("max_items") or SUBTITLE_MAX_PER_CYCLE)
+        force = bool(args.get("force", False))
+        return await sync_external_subtitles_once(keyword=keyword, max_items=max_items, force=force)
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -3554,10 +3923,16 @@ async def emby_danmu_raw(item_id: str, request: Request):
     )
 
 
+@app.post("/api/subtitles/sync")
+async def api_sync_subtitles(keyword: str = "", max_items: int = 40, force: bool = False):
+    return await sync_external_subtitles_once(keyword=keyword, max_items=max_items, force=force)
+
+
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     subs = _load_json(SUBS_FILE, {})
     mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
+    sub_state = _load_json(SUBTITLE_STATE_FILE, {"done": {}, "last_run": None})
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -3568,6 +3943,8 @@ async def health() -> Dict[str, Any]:
         "quark_cookie_configured": bool(_read_quark_cookie()),
         "emby_refresh_configured": bool(EMBY_API_KEY),
         "danmu_bridge_enabled": bool(DANMU_URL and EMBY_API_KEY),
+        "external_subtitle_sync_enabled": bool(EMBY_API_KEY),
+        "external_subtitles_downloaded": len(sub_state.get("done") or {}),
         "telegram_alert_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
         "quark_min_mb": QUARK_STRM_MIN_BYTES // (1024 * 1024),
         "mikan_subscriptions": len(subs),
