@@ -36,7 +36,7 @@ ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -1377,10 +1377,95 @@ def format_115_offline_status(status: Any) -> str:
     }.get(code, f"未知({code})")
 
 
+ALLOWED_115_ROOTS = ("待整理", "媒体库")
+QUALITY_STRIP_RE = re.compile(
+    r"(?i)(?:(?<![A-Z0-9])(?:2160p|1080p|720p|480p|4K|8K|60fps|120fps|10bit|8bit|HDR10\+?|HDR|SDR|DV|DoVi|"
+    r"WEB-?DL|WEBRip|BluRay|BDRip|Remux|HEVC|AVC|H\.?265|H\.?264|x265|x264|AAC|DDP\d?\.?\d?|DTS(?:-HD)?|Atmos|FLAC|v\d)(?![A-Z0-9]))"
+)
+
+
+def _validate_115_path(raw_path: str, allow_root: bool = True) -> Tuple[str, List[str]]:
+    """Validate that a 115 path stays strictly inside /待整理 or /媒体库."""
+    raw = (raw_path or DEFAULT_SAVE_PATH).strip().replace("\\", "/")
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"非法的 115 路径：{raw_path}")
+    if parts[0] not in ALLOWED_115_ROOTS:
+        raise ValueError(f"安全限制：仅允许访问 /待整理 或 /媒体库 目录（收到：{raw_path}）")
+    if not allow_root and len(parts) < 2:
+        raise ValueError(f"安全限制：请指定子目录或具体文件路径（收到：{raw_path}）")
+    return "/" + "/".join(parts), parts
+
+
+def build_standard_episode_filename(
+    filename: str,
+    show_name: str,
+    season_num: int = 1,
+    pad_width: int = 2,
+) -> Optional[str]:
+    """Build Emby-safe '<show> - SxxExxx[ - 4K].<ext>' filename for ambiguous episode names.
+
+    Returns None when the file is not a video, already has a clean SxxExx tag, or no confident
+    episode number can be extracted.
+    """
+    fname = (filename or "").strip()
+    ext = Path(fname).suffix.lower()
+    if ext not in VIDEO_EXTS:
+        return None
+    stem = Path(fname).stem.strip()
+    if not stem:
+        return None
+    # Already has an explicit standard SxxExx tag (e.g. S01E170 / S02E05)
+    if re.search(r"(?i)(?<![A-Z0-9])S0*\d{1,2}\s*[._ -]*E0*\d{1,4}(?![A-Z0-9])", stem):
+        return None
+    if is_non_feature_media(fname):
+        return None
+
+    ep: Optional[int] = None
+    # 1. Explicit Chinese or EP marker: 第169集 / 第01话 / EP140 / E140
+    m = re.search(r"第\s*0*(\d{1,4})\s*[集话話回]", stem)
+    if not m:
+        m = re.search(r"(?i)(?<![A-Z])(?:EP|Episode|E)0*(\d{1,4})(?![A-Z0-9])", stem)
+    if m:
+        ep = int(m.group(1))
+    else:
+        # 2. Strip quality & standalone season tags (fixes 'LS S02 4K 01', '169_4K-', '140 4K', '172')
+        cleaned = QUALITY_STRIP_RE.sub(" ", stem)
+        cleaned = re.sub(r"(?i)(?<![A-Z0-9])S0*\d{1,2}(?![A-Z0-9])", " ", cleaned)
+        cleaned = re.sub(r"[\[\(（【][^\]\)）】]{0,30}[\]\)）】]", " ", cleaned)
+        nums = [int(n) for n in re.findall(r"(?<!\d)(\d{1,4})(?!\d)", cleaned)]
+        # Filter out obvious 4-digit release years
+        nums = [n for n in nums if 1 <= n <= 2000 and not (1950 <= n <= 2035)]
+        if len(nums) == 1:
+            ep = nums[0]
+        elif len(nums) > 1:
+            # Prefer trailing episode number when preceding numbers are part of show prefix
+            tail_m = re.search(r"(\d{1,4})\s*[-_.\s]*$", cleaned)
+            if tail_m:
+                cand = int(tail_m.group(1))
+                if 1 <= cand <= 2000 and not (1950 <= cand <= 2035):
+                    ep = cand
+
+    if ep is None or ep <= 0:
+        return None
+
+    clean_show = re.sub(r"\s*\(\d{4}\)\s*$", "", (show_name or "").strip())
+    clean_show = re.sub(r'[\\/:*?"<>|]+', " ", clean_show).strip() or "Episode"
+    width = max(int(pad_width or 2), 3 if ep >= 100 else 2)
+    ep_str = f"{ep:0{width}d}"
+    s_num = max(0, int(season_num if season_num is not None else 1))
+    upper = stem.upper()
+    qtag = " - 4K" if ("4K" in upper or "2160P" in upper) else ""
+    new_name = f"{clean_show} - S{s_num:02d}E{ep_str}{qtag}{ext}"
+    return None if new_name == fname else new_name
+
+
 class MoviePilotClient:
     def __init__(self) -> None:
         self._bearer: str = ""
         self._bearer_ts: float = 0.0
+        self._storage_id_115: str = ""
+        self._storage_id_ts: float = 0.0
 
     async def _login_bearer(self, client: httpx.AsyncClient) -> str:
         if not MP_USERNAME or not MP_PASSWORD:
@@ -1399,15 +1484,21 @@ class MoviePilotClient:
         return token
 
     async def _bearer_request(
-        self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None
+        self,
+        method: str,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: float = 25.0,
     ) -> Dict[str, Any]:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             if not self._bearer or (time.time() - self._bearer_ts) > 6 * 3600:
                 await self._login_bearer(client)
             resp = await client.request(
                 method,
                 f"{MP_URL}{path}",
                 headers={"Authorization": f"Bearer {self._bearer}"},
+                params=params,
                 json=json_body,
             )
             if resp.status_code in (401, 403):
@@ -1416,6 +1507,7 @@ class MoviePilotClient:
                     method,
                     f"{MP_URL}{path}",
                     headers={"Authorization": f"Bearer {self._bearer}"},
+                    params=params,
                     json=json_body,
                 )
             resp.raise_for_status()
@@ -1470,20 +1562,135 @@ class MoviePilotClient:
                     t["status_text"] = format_115_offline_status(t.get("status"))
         return res
 
-    async def list_115_dir(self, path: str = DEFAULT_SAVE_PATH) -> List[Dict[str, Any]]:
+    async def resolve_115_storage_id(self) -> str:
+        """Resolve MoviePilot's configured 115 storage ID (e.g. P115Plus custom storage or u115)."""
+        if self._storage_id_115 and (time.time() - self._storage_id_ts) < 1800:
+            return self._storage_id_115
+        if MP_API_TOKEN:
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(
+                        f"{MP_URL}/api/v1/system/setting/Directories",
+                        headers={"X-API-KEY": MP_API_TOKEN},
+                    )
+                    if resp.status_code == 200:
+                        dirs = (resp.json().get("data") or {}).get("value") or []
+                        if isinstance(dirs, list):
+                            for d in dirs:
+                                if not isinstance(d, dict):
+                                    continue
+                                dlp = str(d.get("download_path") or "").rstrip("/")
+                                st = str(d.get("storage") or "").strip()
+                                if st and (dlp == DEFAULT_SAVE_PATH.rstrip("/") or dlp == "/待整理"):
+                                    self._storage_id_115 = st
+                                    self._storage_id_ts = time.time()
+                                    return st
+                            for d in dirs:
+                                if isinstance(d, dict) and str(d.get("storage") or "").startswith(("storage-", "u115")):
+                                    self._storage_id_115 = str(d["storage"]).strip()
+                                    self._storage_id_ts = time.time()
+                                    return self._storage_id_115
+            except Exception as exc:
+                logger.warning("Resolve 115 storage ID failed, falling back to u115: %s", exc)
+        self._storage_id_115 = "u115"
+        self._storage_id_ts = time.time()
+        return self._storage_id_115
+
+    async def list_115_dir(
+        self,
+        path: str = DEFAULT_SAVE_PATH,
+        storage: str = "",
+        fileitem: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
         if not MP_API_TOKEN:
             return []
-        norm_path = path.rstrip("/") + "/"
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        st = storage.strip() or (await self.resolve_115_storage_id())
+        if fileitem:
+            payload = dict(fileitem)
+            if not payload.get("storage"):
+                payload["storage"] = st
+        else:
+            norm_path = path.rstrip("/") + "/"
+            payload = {"storage": st, "path": norm_path, "type": "dir"}
+        async with httpx.AsyncClient(timeout=25.0) as client:
             resp = await client.post(
                 f"{MP_URL}/api/v1/storage/list",
                 headers={"X-API-KEY": MP_API_TOKEN},
-                json={"storage": "u115", "path": norm_path, "type": "dir"},
+                json=payload,
             )
             resp.raise_for_status()
             body = resp.json()
             data = body.get("data")
-            return data if isinstance(data, list) else []
+            if isinstance(data, list):
+                return data
+            if st != "u115" and not fileitem:
+                resp2 = await client.post(
+                    f"{MP_URL}/api/v1/storage/list",
+                    headers={"X-API-KEY": MP_API_TOKEN},
+                    json={"storage": "u115", "path": payload["path"], "type": "dir"},
+                )
+                resp2.raise_for_status()
+                d2 = resp2.json().get("data")
+                return d2 if isinstance(d2, list) else []
+            return []
+
+    async def list_115_files_detailed(
+        self,
+        path: str = DEFAULT_SAVE_PATH,
+        keyword: str = "",
+        include_children: bool = False,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Safely list files/directories inside 115 /待整理 or /媒体库 via MoviePilot storage API."""
+        clean_path, _ = _validate_115_path(path, allow_root=True)
+        st = await self.resolve_115_storage_id()
+        raw_items = await self.list_115_dir(clean_path, storage=st)
+        kw_low = (keyword or "").strip().lower()
+        filtered = [
+            it
+            for it in raw_items
+            if isinstance(it, dict)
+            and (not kw_low or kw_low in str(it.get("name") or "").lower() or kw_low in str(it.get("path") or "").lower())
+        ]
+        cap = max(1, min(int(limit or 50), 150))
+        rows: List[Dict[str, Any]] = []
+        peeked = 0
+        for it in filtered[:cap]:
+            is_dir = str(it.get("type") or "") == "dir"
+            entry: Dict[str, Any] = {
+                "type": "dir" if is_dir else "file",
+                "name": str(it.get("name") or ""),
+                "path": str(it.get("path") or ""),
+                "size": "" if is_dir else _format_size(int(it.get("size") or 0)),
+                "storage": str(it.get("storage") or st),
+                "fileid": str(it.get("fileid") or ""),
+            }
+            if include_children and is_dir and peeked < 15:
+                peeked += 1
+                try:
+                    sub = await self.list_115_dir(fileitem=it, storage=entry["storage"])
+                    entry["child_count"] = len(sub)
+                    entry["children"] = [
+                        {
+                            "type": str(c.get("type") or "file"),
+                            "name": str(c.get("name") or ""),
+                            "path": str(c.get("path") or ""),
+                            "size": "" if str(c.get("type") or "") == "dir" else _format_size(int(c.get("size") or 0)),
+                        }
+                        for c in sub[:15]
+                    ]
+                except Exception as exc:
+                    entry["children_error"] = str(exc)
+            rows.append(entry)
+        return {
+            "storage": st,
+            "path": clean_path,
+            "keyword": keyword.strip(),
+            "total_in_dir": len(raw_items),
+            "matched": len(filtered),
+            "returned": len(rows),
+            "items": rows,
+        }
 
     async def trigger_manual_transfer(self, path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
         return await self._bearer_request(
@@ -1491,6 +1698,209 @@ class MoviePilotClient:
             "/api/v1/plugin/P115StrmHelper/manual_transfer",
             json_body={"path": path.rstrip("/") or DEFAULT_SAVE_PATH},
         )
+
+    async def manual_transfer_115_fileitem(
+        self,
+        fileitem: Dict[str, Any],
+        tmdbid: Optional[int] = None,
+        type_name: str = "",
+        season: Optional[int] = None,
+        episode_detail: str = "",
+        episode_offset: str = "",
+        target_storage: str = "",
+        target_path: str = "/媒体库",
+        transfer_type: str = "move",
+        preview: bool = False,
+    ) -> Dict[str, Any]:
+        """Call MoviePilot /api/v1/transfer/manual synchronously for one 115 FileItem."""
+        st = target_storage.strip() or str(fileitem.get("storage") or "") or (await self.resolve_115_storage_id())
+        payload: Dict[str, Any] = {
+            "fileitem": fileitem,
+            "transfer_type": transfer_type or "move",
+            "target_storage": st,
+            "target_path": target_path or "/媒体库",
+            "scrape": False,
+            "library_type_folder": True,
+            "library_category_folder": True,
+            "preview": bool(preview),
+        }
+        if tmdbid is not None and int(tmdbid) > 0:
+            tid = int(tmdbid)
+            payload["tmdbid"] = tid
+            payload["media_source"] = "themoviedb"
+            payload["media_id"] = str(tid)
+        if type_name.strip():
+            payload["type_name"] = type_name.strip()
+        if season is not None and int(season) >= 0:
+            payload["season"] = int(season)
+        if episode_detail.strip():
+            payload["episode_detail"] = episode_detail.strip()
+        if episode_offset.strip():
+            payload["episode_offset"] = episode_offset.strip()
+        return await self._bearer_request(
+            "POST",
+            "/api/v1/transfer/manual",
+            json_body=payload,
+            params={"background": "false"},
+            timeout=65.0,
+        )
+
+    async def organize_115_media(
+        self,
+        path: str = DEFAULT_SAVE_PATH,
+        keyword: str = "",
+        tmdbid: Optional[int] = None,
+        type_name: str = "",
+        season: Optional[int] = None,
+        episode_detail: str = "",
+        episode_offset: str = "",
+        preview: bool = False,
+        max_files: int = 20,
+    ) -> Dict[str, Any]:
+        """Organize 115 /待整理 items: full directory scan or precise TMDB/season manual transfer."""
+        clean_path, parts = _validate_115_path(path or DEFAULT_SAVE_PATH, allow_root=True)
+        kw = (keyword or "").strip()
+
+        # Mode A: full /待整理 scan via P115StrmHelper when no specific target/keyword/tmdbid is given
+        if len(parts) == 1 and parts[0] == "待整理" and not kw and not tmdbid:
+            res = await self.trigger_manual_transfer(DEFAULT_SAVE_PATH)
+            return {
+                "mode": "directory_scan",
+                "path": DEFAULT_SAVE_PATH,
+                "triggered": True,
+                "result": res,
+            }
+
+        st = await self.resolve_115_storage_id()
+        cap = max(1, min(int(max_files or 20), 30))
+        target_files: List[Dict[str, Any]] = []
+
+        async def _collect_video_files(entry: Dict[str, Any], depth: int = 0) -> None:
+            if len(target_files) >= cap:
+                return
+            ename = str(entry.get("name") or "")
+            if str(entry.get("type") or "") == "file":
+                ext = Path(ename).suffix.lower()
+                if ext in VIDEO_EXTS and not is_non_feature_media(ename):
+                    target_files.append(entry)
+                return
+            if depth >= 2 or is_disc_image_release(ename):
+                return
+            children = await self.list_115_dir(fileitem=entry, storage=st)
+            for ch in children:
+                if len(target_files) >= cap:
+                    break
+                await _collect_video_files(ch, depth=depth + 1)
+
+        # Resolve target FileItem(s)
+        if len(parts) == 1:
+            root_items = await self.list_115_dir(clean_path, storage=st)
+            kw_low = kw.lower()
+            matched = [
+                it
+                for it in root_items
+                if isinstance(it, dict)
+                and (not kw_low or kw_low in str(it.get("name") or "").lower())
+            ]
+            for it in matched:
+                if len(target_files) >= cap:
+                    break
+                await _collect_video_files(it, depth=0)
+        else:
+            parent_path = "/" + "/".join(parts[:-1])
+            leaf = parts[-1]
+            siblings = await self.list_115_dir(parent_path, storage=st)
+            hit = next((it for it in siblings if str(it.get("name") or "") == leaf), None)
+            if not hit:
+                raise RuntimeError(f"115 路径不存在：{clean_path}")
+            if kw and str(hit.get("type") or "") == "dir":
+                children = await self.list_115_dir(fileitem=hit, storage=st)
+                kw_low = kw.lower()
+                for ch in children:
+                    if len(target_files) >= cap:
+                        break
+                    if kw_low in str(ch.get("name") or "").lower():
+                        await _collect_video_files(ch, depth=1)
+            else:
+                await _collect_video_files(hit, depth=0)
+
+        if not target_files:
+            return {
+                "mode": "targeted_manual_transfer",
+                "path": clean_path,
+                "keyword": kw,
+                "preview": bool(preview),
+                "matched_files": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "results": [],
+                "message": "未找到匹配的可整理视频文件（可能已被整理移动或仅含非视频文件）",
+            }
+
+        results: List[Dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        for fitem in target_files:
+            try:
+                res = await self.manual_transfer_115_fileitem(
+                    fitem,
+                    tmdbid=tmdbid,
+                    type_name=type_name,
+                    season=season,
+                    episode_detail=episode_detail,
+                    episode_offset=episode_offset,
+                    target_storage=st,
+                    preview=preview,
+                )
+                ok = bool(res.get("success"))
+                data = res.get("data") or {}
+                item_info = (data.get("items") or [{}])[0] if isinstance(data, dict) else {}
+                if ok:
+                    succeeded += 1
+                else:
+                    failed += 1
+                results.append(
+                    {
+                        "source": str(fitem.get("path") or fitem.get("name") or ""),
+                        "ok": ok,
+                        "target": item_info.get("target"),
+                        "title": item_info.get("title"),
+                        "season": item_info.get("season"),
+                        "episode": item_info.get("episode"),
+                        "message": str(res.get("message") or item_info.get("message") or ""),
+                    }
+                )
+            except Exception as exc:
+                failed += 1
+                results.append(
+                    {
+                        "source": str(fitem.get("path") or fitem.get("name") or ""),
+                        "ok": False,
+                        "message": str(exc),
+                    }
+                )
+            await asyncio.sleep(0.3)
+
+        emby_refreshed = False
+        if not preview and succeeded > 0:
+            try:
+                emby_refreshed = await emby_client.refresh_library()
+            except Exception:
+                pass
+
+        return {
+            "mode": "targeted_manual_transfer",
+            "path": clean_path,
+            "keyword": kw,
+            "preview": bool(preview),
+            "tmdbid": tmdbid,
+            "season": season,
+            "matched_files": len(target_files),
+            "succeeded": succeeded,
+            "failed": failed,
+            "emby_refreshed": emby_refreshed,
+            "results": results,
+        }
 
     async def search_transfer_history(self, title: str = "", count: int = 30) -> List[Dict[str, Any]]:
         if not MP_API_TOKEN:
@@ -1945,8 +2355,11 @@ class QuarkClient:
         path: str,
         new_name: str = "",
         clean_junk: bool = True,
+        season: Optional[int] = None,
+        show_name: str = "",
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Safely list, rename, delete, or normalize season folders inside Quark /媒体库/."""
+        """Safely list, rename, delete, normalize season folders, or normalize episode filenames inside Quark /媒体库/."""
         act = (action or "list").strip().lower()
         if act == "list":
             clean_path, _ = _validate_quark_media_path(path, allow_category_root=True)
@@ -2031,7 +2444,85 @@ class QuarkClient:
                 "skipped": skipped,
             }
 
-        raise ValueError(f"不支持的 action: {action}（支持 list/rename/delete/normalize_seasons）")
+        if act == "normalize_episodes":
+            clean_path, parts = _validate_quark_media_path(path, allow_category_root=False)
+            # Infer show_name and season from path like /媒体库/国漫/灵笼 (2019)/Season 2
+            inferred_season = season
+            if inferred_season is None:
+                m_s = re.search(r"(?i)^Season\s*(\d+)$", parts[-1])
+                if m_s:
+                    inferred_season = int(m_s.group(1))
+                else:
+                    std_s = classify_quark_season_name(parts[-1])
+                    if std_s and std_s.startswith("Season "):
+                        inferred_season = int(std_s.split()[-1])
+                    else:
+                        inferred_season = 1
+            inferred_show = show_name.strip()
+            if not inferred_show:
+                if len(parts) >= 4 and (
+                    re.match(r"(?i)^Season\s*\d+$", parts[-1]) or classify_quark_season_name(parts[-1])
+                ):
+                    inferred_show = parts[-2]
+                elif len(parts) >= 3:
+                    inferred_show = parts[2]
+                else:
+                    inferred_show = parts[-1]
+
+            renamed: List[Dict[str, str]] = []
+            skipped: List[str] = []
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                dir_fid = await self._resolve_dir_fid(client, clean_path)
+                items = await self._list_dir(client, dir_fid)
+                existing_names = {str(it.get("file_name") or "") for it in items}
+                video_items = [
+                    it
+                    for it in items
+                    if not it.get("dir") and Path(str(it.get("file_name") or "")).suffix.lower() in VIDEO_EXTS
+                ]
+                pad_width = 3 if len(video_items) >= 100 else 2
+                for it in video_items:
+                    fname = str(it.get("file_name") or "").strip()
+                    fid = str(it.get("fid") or "")
+                    if not fname or not fid:
+                        continue
+                    new_fn = build_standard_episode_filename(
+                        fname, show_name=inferred_show, season_num=inferred_season, pad_width=pad_width
+                    )
+                    if not new_fn:
+                        continue
+                    if new_fn in existing_names:
+                        skipped.append(f"{fname} -> {new_fn}（目标已存在）")
+                        continue
+                    if dry_run:
+                        renamed.append({"from": fname, "to": new_fn})
+                        existing_names.add(new_fn)
+                        continue
+                    resp = await client.post(
+                        f"{self.BASE}/1/clouddrive/file/rename",
+                        headers=self._headers(),
+                        params={"pr": "ucpro", "fr": "pc", "uc_param_str": ""},
+                        json={"fid": fid, "file_name": new_fn},
+                    )
+                    if resp.status_code == 200 and (resp.json() or {}).get("code") in (0, None):
+                        renamed.append({"from": fname, "to": new_fn})
+                        existing_names.add(new_fn)
+                    else:
+                        skipped.append(f"{fname} -> {new_fn}（重命名失败）")
+                    await asyncio.sleep(0.25)
+            return {
+                "action": "normalize_episodes",
+                "path": clean_path,
+                "show_name": re.sub(r"\s*\(\d{4}\)\s*$", "", inferred_show).strip(),
+                "season": inferred_season,
+                "dry_run": bool(dry_run),
+                "total_videos": len(video_items),
+                "renamed_count": len(renamed),
+                "renamed": renamed[:50],
+                "skipped": skipped[:20],
+            }
+
+        raise ValueError(f"不支持的 action: {action}（支持 list/rename/delete/normalize_seasons/normalize_episodes）")
 
     async def _delete_fids(self, client: httpx.AsyncClient, fids: List[str]) -> bool:
         if not fids:
@@ -4657,16 +5148,50 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_quark_files",
-        "description": "安全管理夸克 SVIP `/媒体库/` 目录内的影视文件：支持 list（查看目录与文件体积/压缩包/广告）、rename（重命名火星文片名或季目录）、delete（删广告/重复版本/错链，严禁删除根目录和顶级分类）、normalize_seasons（一键把「第1季/恶搞之家：第24季」批量规范成「Season 1..N」并清理 .doc/.jpg/.txt 广告），修改后自动同步 STRM 刷新 Emby。",
+        "description": "安全管理夸克 SVIP `/媒体库/` 目录内的影视文件：支持 list（查看目录与文件体积/压缩包/广告）、rename（重命名火星文片名或季目录）、delete（删广告/重复版本/错链，严禁删除根目录和顶级分类）、normalize_seasons（一键把「第1季/恶搞之家：第24季」批量规范成「Season 1..N」并清理 .doc/.jpg/.txt 广告）、normalize_episodes（一键把 `LS S02 4K 01.mp4`、`169_4K-.mp4`、`140 4K.mp4` 等易被 Emby 错认集号的文件名规范成 `片名 - SxxExxx - 4K.mp4`），修改后自动同步 STRM 刷新 Emby。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "rename", "delete", "normalize_seasons"]},
-                "path": {"type": "string", "description": "夸克路径，必须以 /媒体库/ 开头，如 /媒体库/国漫/斗破苍穹 (2017)"},
+                "action": {"type": "string", "enum": ["list", "rename", "delete", "normalize_seasons", "normalize_episodes"]},
+                "path": {"type": "string", "description": "夸克路径，必须以 /媒体库/ 开头，如 /媒体库/国漫/灵笼 (2019)/Season 2"},
                 "new_name": {"type": "string", "description": "action=rename 时必填的新名称", "default": ""},
                 "clean_junk": {"type": "boolean", "description": "action=normalize_seasons 时是否顺手清理广告/文档垃圾文件，默认 true", "default": True},
+                "season": {"type": "integer", "description": "action=normalize_episodes 时可选指定季号（默认从路径 Season N 自动推断，否则 1）"},
+                "show_name": {"type": "string", "description": "action=normalize_episodes 时可选指定标准片名（默认从路径自动推断）", "default": ""},
+                "dry_run": {"type": "boolean", "description": "action=normalize_episodes 时设为 true 仅预览不实际重命名，默认 false", "default": False},
             },
             "required": ["action", "path"],
+        },
+    },
+    {
+        "name": "list_115_files",
+        "description": "直接浏览 115 网盘 `/待整理` 或 `/媒体库` 目录及其子文件（绕过 MoviePilot 内置文件工具对 115 插件存储的限制），支持按关键词筛选和展开子目录查看实际视频文件名与大小。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "115 目录路径，必须在 /待整理 或 /媒体库 下，默认 /待整理", "default": "/待整理"},
+                "keyword": {"type": "string", "description": "可选：按目录名或文件名关键词过滤（不区分大小写）", "default": ""},
+                "include_children": {"type": "boolean", "description": "是否顺便展开一层子目录查看内部视频文件（最多展开 15 个目录），默认 false", "default": False},
+                "limit": {"type": "integer", "description": "最多返回条数（1-150，默认 50）", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "organize_115_media",
+        "description": "在 115 `/待整理` 中触发全目录整理，或针对 MoviePilot 自动识别失败（报「未识别到媒体信息」）的目录/单集，按指定路径/关键词 + TMDB ID + 季号同步执行精准手动整理入库 `/媒体库` 并刷新 Emby，无需用户回网页端手动操作。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "115 目录或文件路径（默认 /待整理；不传 keyword 和 tmdbid 时触发全目录自动整理）", "default": "/待整理"},
+                "keyword": {"type": "string", "description": "可选：按名称关键词匹配 /待整理 下的多个子目录/文件批量整理（如 仙逆、Xian Ni、Perfect World）", "default": ""},
+                "tmdbid": {"type": "integer", "description": "可选但强烈建议：手动指定 TMDB ID（如 仙逆=223911、完美世界=124003、牧神记=236534），彻底解决自动识别失败"},
+                "type_name": {"type": "string", "description": "媒体类型：电视剧 或 电影（指定 tmdbid 时建议一并填写）", "default": ""},
+                "season": {"type": "integer", "description": "剧集季号（如 1、2、5）"},
+                "episode_detail": {"type": "string", "description": "可选：仅当单个文件需要强制指定集号时填写（如 25）", "default": ""},
+                "episode_offset": {"type": "string", "description": "可选：集数偏移表达式（如 EP+100）", "default": ""},
+                "preview": {"type": "boolean", "description": "设为 true 仅预览整理目标路径和识别结果，不实际移动文件，默认 false", "default": False},
+                "max_files": {"type": "integer", "description": "单次最多同步整理的视频文件数（1-30，默认 20）", "default": 20},
+            },
         },
     },
     {
@@ -4950,11 +5475,61 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         path = str(args.get("path") or "").strip()
         new_name = str(args.get("new_name") or "").strip()
         clean_junk = bool(args.get("clean_junk", True))
-        res = await quark_client.manage_files(action=action, path=path, new_name=new_name, clean_junk=clean_junk)
-        if action in ("rename", "delete", "normalize_seasons"):
+        raw_season = args.get("season")
+        season_val = int(raw_season) if raw_season is not None and str(raw_season).strip() != "" else None
+        show_name = str(args.get("show_name") or "").strip()
+        dry_run = bool(args.get("dry_run", False))
+        res = await quark_client.manage_files(
+            action=action,
+            path=path,
+            new_name=new_name,
+            clean_junk=clean_junk,
+            season=season_val,
+            show_name=show_name,
+            dry_run=dry_run,
+        )
+        if action in ("rename", "delete", "normalize_seasons") or (
+            action == "normalize_episodes" and not dry_run and int(res.get("renamed_count") or 0) > 0
+        ):
             async with quark_sync_lock:
                 res["strm_sync"] = await openlist_client.sync_quark_strm()
         return res
+
+    if name == "list_115_files":
+        path = str(args.get("path") or DEFAULT_SAVE_PATH).strip()
+        keyword = str(args.get("keyword") or "").strip()
+        include_children = bool(args.get("include_children", False))
+        limit = int(args.get("limit") or 50)
+        return await mp_client.list_115_files_detailed(
+            path=path,
+            keyword=keyword,
+            include_children=include_children,
+            limit=limit,
+        )
+
+    if name == "organize_115_media":
+        path = str(args.get("path") or DEFAULT_SAVE_PATH).strip()
+        keyword = str(args.get("keyword") or "").strip()
+        raw_tmdb = args.get("tmdbid")
+        tmdbid_val = int(raw_tmdb) if raw_tmdb is not None and str(raw_tmdb).strip() != "" else None
+        type_name = str(args.get("type_name") or "").strip()
+        raw_season = args.get("season")
+        season_val = int(raw_season) if raw_season is not None and str(raw_season).strip() != "" else None
+        episode_detail = str(args.get("episode_detail") or "").strip()
+        episode_offset = str(args.get("episode_offset") or "").strip()
+        preview = bool(args.get("preview", False))
+        max_files = int(args.get("max_files") or 20)
+        return await mp_client.organize_115_media(
+            path=path,
+            keyword=keyword,
+            tmdbid=tmdbid_val,
+            type_name=type_name,
+            season=season_val,
+            episode_detail=episode_detail,
+            episode_offset=episode_offset,
+            preview=preview,
+            max_files=max_files,
+        )
 
     if name == "sync_subtitles":
         keyword = str(args.get("keyword") or "").strip()

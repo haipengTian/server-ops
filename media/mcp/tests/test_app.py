@@ -479,6 +479,107 @@ def test_seedhub_search_and_detail_parsers():
     assert "search_seedhub" in tool_names
 
 
+def test_115_browse_organize_and_episode_normalizer():
+    import asyncio
+
+    # 1. _validate_115_path security guard
+    assert mod._validate_115_path("/待整理")[0] == "/待整理"
+    assert mod._validate_115_path("/媒体库/电视剧/国漫")[0] == "/媒体库/电视剧/国漫"
+    for bad in ("/", "/私人照片", "/待整理/../私密", "/媒体库/.."):
+        try:
+            mod._validate_115_path(bad)
+            assert False, f"expected ValueError for {bad}"
+        except ValueError:
+            pass
+    try:
+        mod._validate_115_path("/待整理", allow_root=False)
+        assert False, "expected ValueError for root when allow_root=False"
+    except ValueError:
+        pass
+
+    # 2. build_standard_episode_filename fixes real Emby mis-id filenames
+    assert mod.build_standard_episode_filename("LS S02 4K 01.mp4", "灵笼 (2019)", season_num=2) == "灵笼 - S02E01 - 4K.mp4"
+    assert mod.build_standard_episode_filename("LS S01 4K 16.mp4", "灵笼 (2019)", season_num=1) == "灵笼 - S01E16 - 4K.mp4"
+    assert mod.build_standard_episode_filename("169_4K-.mp4", "仙逆 (2023)", season_num=1) == "仙逆 - S01E169 - 4K.mp4"
+    assert mod.build_standard_episode_filename("140 4K.mp4", "遮天 (2023)", season_num=1) == "遮天 - S01E140 - 4K.mp4"
+    assert mod.build_standard_episode_filename("172.mkv", "仙逆 (2023)", season_num=1) == "仙逆 - S01E172.mkv"
+    assert mod.build_standard_episode_filename("第105话 4K.mp4", "牧神记 (2024)", season_num=1) == "牧神记 - S01E105 - 4K.mp4"
+    # Already standard SxxExx or non-video files are untouched
+    assert mod.build_standard_episode_filename("Renegade.Immortal.S01E170.2160p.mkv", "仙逆", season_num=1) is None
+    assert mod.build_standard_episode_filename("仙逆 - S01E169 - 4K.mp4", "仙逆", season_num=1) is None
+    assert mod.build_standard_episode_filename("海报.jpg", "仙逆", season_num=1) is None
+    assert mod.build_standard_episode_filename("预告片 01.mp4", "仙逆", season_num=1) is None
+
+    # 3. MCP tool definitions exist with expected schema
+    tools_by_name = {t["name"]: t for t in mod.TOOLS}
+    assert "list_115_files" in tools_by_name
+    assert "organize_115_media" in tools_by_name
+    assert "normalize_episodes" in tools_by_name["manage_quark_files"]["inputSchema"]["properties"]["action"]["enum"]
+
+    # 4. Mocked async test for list_115_files_detailed and organize_115_media
+    mp = mod.MoviePilotClient()
+    mp._storage_id_115 = "storage-test115"
+    mp._storage_id_ts = 10**12
+
+    async def fake_list(path="/待整理", storage="", fileitem=None):
+        if fileitem and "Xian NI - 158" in str(fileitem.get("name")):
+            return [{
+                "type": "file",
+                "name": "[Shridhuu][4K] Renegade Immortal - 仙逆 Xian NI - 158.mkv",
+                "path": "/待整理/[Shridhuu][4K] Renegade Immortal - 仙逆 Xian NI - 158.mkv/[Shridhuu][4K] Renegade Immortal - 仙逆 Xian NI - 158.mkv",
+                "size": 1412460325,
+                "storage": "storage-test115",
+                "fileid": "f158",
+            }]
+        return [
+            {
+                "type": "dir",
+                "name": "[Shridhuu][4K] Renegade Immortal - 仙逆 Xian NI - 158.mkv",
+                "path": "/待整理/[Shridhuu][4K] Renegade Immortal - 仙逆 Xian NI - 158.mkv/",
+                "storage": "storage-test115",
+                "fileid": "d158",
+            },
+            {
+                "type": "dir",
+                "name": "Other.Movie.2025",
+                "path": "/待整理/Other.Movie.2025/",
+                "storage": "storage-test115",
+                "fileid": "d999",
+            },
+        ]
+
+    calls = []
+
+    async def fake_manual(fileitem, **kwargs):
+        calls.append((fileitem, kwargs))
+        return {
+            "success": True,
+            "message": "",
+            "data": {
+                "items": [{
+                    "target": "/媒体库/电视剧/国漫/仙逆 (2023)/Season 1/仙逆 - S01E158 - 第 158 集.mkv",
+                    "title": "仙逆 (2023)",
+                    "season": 1,
+                    "episode": 158,
+                }]
+            },
+        }
+
+    mp.list_115_dir = fake_list
+    mp.manual_transfer_115_fileitem = fake_manual
+
+    listed = asyncio.run(mp.list_115_files_detailed(path="/待整理", keyword="Xian NI", include_children=True))
+    assert listed["matched"] == 1
+    assert listed["items"][0]["child_count"] == 1
+
+    org = asyncio.run(
+        mp.organize_115_media(path="/待整理", keyword="Xian NI", tmdbid=223911, type_name="电视剧", season=1, preview=True)
+    )
+    assert org["mode"] == "targeted_manual_transfer"
+    assert org["matched_files"] == 1 and org["succeeded"] == 1 and org["failed"] == 0
+    assert calls[0][1]["tmdbid"] == 223911 and calls[0][1]["preview"] is True
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -494,4 +595,5 @@ if __name__ == "__main__":
     test_external_subtitle_scoring_and_decoding()
     test_quark_inspect_and_manage_helpers()
     test_seedhub_search_and_detail_parsers()
+    test_115_browse_organize_and_episode_normalizer()
     print("ALL_MCP_TESTS_OK")
