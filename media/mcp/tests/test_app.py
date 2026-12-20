@@ -217,6 +217,69 @@ def test_jyhui_html_parsers():
     assert stage_fail == "offline_failed"
 
 
+def test_disc_image_and_tv_pack_batch_selection():
+    # Raw BDMV / UHD Blu-ray disc folders must be rejected; Remux / BDRip / WEB-DL / x265 allowed
+    assert mod.is_disc_image_release(
+        "蜘蛛侠：崭新之日.Spider-Man.Brand.New.Day.2026.2160p.UHD.Blu-ray.HEVC.Atmos.TrueHD7.1-TGA"
+    ) is True
+    assert mod.is_disc_image_release("UHD原盘 沙丘2 2024 蓝光原盘 BDMV") is True
+    assert mod.is_disc_image_release("阿凡达2.2022.BDISO.ISO") is True
+    assert mod.is_disc_image_release("沙丘2.2024.2160p.UHD.BluRay.Remux.HEVC.TrueHD.mkv") is False
+    assert mod.is_disc_image_release("星际穿越.2014.2160p.BluRay.x265.10bit-CHD") is False
+    assert mod.is_disc_image_release("[DBD-Raws][青之箱][01-25TV全集][1080P][BDRip][HEVC-10bit][MKV]") is False
+    assert mod.matches_subscription_candidate(
+        {"title": "蜘蛛侠：崭新之日.Spider-Man.Brand.New.Day.2026.2160p.UHD.Blu-ray.HEVC.Atmos.TrueHD7.1-TGA"},
+        "蜘蛛侠：崭新之日",
+        "2026",
+        "电影",
+    ) is False
+
+    # Season pack vs single episode parsing
+    assert mod.is_season_pack("[DBD-Raws][青之箱][01-25TV全集][1080P][BDRip]") is True
+    assert mod.is_season_pack("[BDrip] Ranma 1-2 S01 [ktnbytes]") is True
+    assert mod.is_season_pack("[LoliHouse] Ao Ashi S2 - 06 [WebRip 1080p HEVC-10bit]") is False
+    assert mod.extract_episode_number("[LoliHouse] Ao Ashi S2 - 06 [WebRip 1080p HEVC-10bit]") == 6
+    assert mod.extract_episode_number("【喵萌奶茶屋】[青之箱][10][1080p][简日双语]") == 10
+    assert mod.extract_episode_number("仙逆 S01E171 4K WEB-DL") == 171
+    assert mod.extract_episode_number("[DBD-Raws][青之箱][01-25TV全集][1080P][BDRip]") is None
+    assert mod.extract_release_group("[4K][DBD-Raws][青之箱][01-25]") == "dbd-raws"
+    assert mod.extract_release_group("[LoliHouse] Ao Ashi S2 - 06 [WebRip 1080p]") == "lolihouse"
+
+    # Case 1: Pack beats single episodes
+    mixed = [
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 01 [1080p][简日]", "url": "magnet:?xt=urn:btih:1", "score": 15},
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 02 [1080p][简日]", "url": "magnet:?xt=urn:btih:2", "score": 15},
+        {"cloud_type": "dmhy", "title": "[DBD-Raws][青之箱][01-25TV全集][1080P][BDRip]", "url": "magnet:?xt=urn:btih:3", "score": 30},
+    ]
+    mode, picked, _ = mod.select_tv_candidates(mixed)
+    assert mode == "pack"
+    assert len(picked) == 1
+    assert "01-25TV全集" in picked[0]["title"]
+
+    # Case 2: Ongoing weekly anime with no pack -> locks onto best subgroup and backfills E01..E04 in ascending order
+    ongoing = [
+        {"cloud_type": "mikan", "title": "[OtherSub] 青之箱 - 04 [720p]", "url": "magnet:?xt=urn:btih:a4", "score": 15},
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 04 [1080p][简日]", "url": "magnet:?xt=urn:btih:b4", "score": 15},
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 02 [1080p][简日]", "url": "magnet:?xt=urn:btih:b2", "score": 15},
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 01 [1080p][简日]", "url": "magnet:?xt=urn:btih:b1", "score": 15},
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 03 [1080p][简日]", "url": "magnet:?xt=urn:btih:b3", "score": 15},
+    ]
+    mode2, picked2, grp2 = mod.select_tv_candidates(ongoing)
+    assert mode2 == "batch_episodes"
+    assert grp2 == "lolihouse"
+    assert [p["episode_num"] for p in picked2] == [1, 2, 3, 4]
+
+    # Case 3: Weekly incremental update -> skips already downloaded E01..E04, stays with lolihouse for E05
+    ongoing_next = ongoing + [
+        {"cloud_type": "mikan", "title": "[LoliHouse] 青之箱 - 05 [1080p][简日]", "url": "magnet:?xt=urn:btih:b5", "score": 15},
+        {"cloud_type": "mikan", "title": "[OtherSub] 青之箱 - 05 [1080p][简日]", "url": "magnet:?xt=urn:btih:a5", "score": 15},
+    ]
+    mode3, picked3, grp3 = mod.select_tv_candidates(ongoing_next, known_episodes={1, 2, 3, 4}, preferred_group="lolihouse")
+    assert mode3 == "batch_episodes"
+    assert grp3 == "lolihouse"
+    assert [p["episode_num"] for p in picked3] == [5]
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -228,4 +291,5 @@ if __name__ == "__main__":
     test_normalize_quark_strm_rel_parts()
     test_strict_pansou_filters_and_public_bt_rss()
     test_jyhui_html_parsers()
+    test_disc_image_and_tv_pack_batch_selection()
     print("ALL_MCP_TESTS_OK")

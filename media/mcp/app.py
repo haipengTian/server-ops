@@ -33,7 +33,7 @@ SEEN_FILE = DATA_DIR / "mikan_seen.json"
 MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -600,6 +600,190 @@ def rank_pansou_results(
     return out
 
 
+DISC_IMAGE_EXPLICIT_RE = re.compile(
+    r"(?i)(?:BDMV|BDISO|DVDISO|VIDEO_TS|蓝光原盘|UHD原盘|DIY原盘|中字原盘|原盘|"
+    r"(?<![A-Z0-9])ISO(?![A-Z0-9])|COMPLETE[\s._-]*(?:UHD[\s._-]*)?BLU-?RAY|FULL[\s._-]*BLU-?RAY)"
+)
+RAW_BLURAY_RE = re.compile(r"(?i)(?:UHD[\s._-]*)?BLU-?RAY")
+SINGLE_FILE_ENCODE_RE = re.compile(
+    r"(?i)(?:REMUX|BDRIP|BRRIP|WEB-?DL|WEBRIP|X264|X265|H\.?264|H\.?265|AV1|\.(?:MKV|MP4)(?:\b|$))"
+)
+PACK_RANGE_RE = re.compile(
+    r"(?i)(?:[\[\(【\s._-](?:EP?|第)?0*(\d{1,3})\s*[-~～至到]\s*(?:EP?|第)?0*(\d{1,3})\s*(?:[\]\)】集话話回]|TV|全|$))"
+)
+SINGLE_EP_PATTERNS = [
+    re.compile(r"(?i)S\d{1,2}E0*(\d{1,4})(?!\s*[-~～]\s*E?\d)"),
+    re.compile(r"第\s*0*(\d{1,4})\s*[集话話回](?!\s*[-~～至到])"),
+    re.compile(r"(?i)(?<![A-Za-z0-9])EP?\s*0*(\d{1,4})(?![A-Za-z0-9\-~～])"),
+    re.compile(r"[\[\(【]\s*0*(\d{1,4})(?:v\d)?\s*(?:集|话|話)?\s*[\]\)】]"),
+    re.compile(r"\s[-–—]\s*0*(\d{1,4})(?:v\d)?(?=\s*[\[\(【.]|\s+(?:1080|2160|720|WEB|BD|HEVC|AVC|CHS|CHT|GB|BIG5|MP4|MKV)|$)"),
+]
+NON_GROUP_TAG_RE = re.compile(
+    r"(?i)^(?:4K|2160P|1080P|720P|BDRIP|BDREMUX|REMUX|WEB-?DL|WEBRIP|HEVC|AVC|MKV|MP4|CHS|CHT|GB|BIG5|10BIT|8BIT|HDR\d*|DV|新番|国漫|日番|动画|剧场版)$"
+)
+PREFERRED_SUBGROUPS = (
+    "lolihouse",
+    "nekomoe",
+    "喵萌奶茶屋",
+    "sakurato",
+    "桜都",
+    "ani",
+    "北宇治",
+    "澄空",
+    "诸神",
+    "雪飘",
+    "漫猫",
+    "千夏",
+    "幻樱",
+    "lilith-raws",
+    "dbd-raws",
+    "tsdm",
+    "霜庭云花",
+    "sweetsub",
+    "悠哈璃羽",
+    "极影字幕社",
+)
+
+
+def is_disc_image_release(name_or_title: str) -> bool:
+    """Detect raw BDMV/ISO/UHD Blu-ray disc folder releases unsuitable for STRM+302 playback."""
+    s = str(name_or_title or "").strip()
+    if not s:
+        return False
+    if DISC_IMAGE_EXPLICIT_RE.search(s):
+        return True
+    if RAW_BLURAY_RE.search(s) and not SINGLE_FILE_ENCODE_RE.search(s):
+        return True
+    return False
+
+
+def is_season_pack(title: str) -> bool:
+    """Return True if title represents a full-season or multi-episode pack rather than a single episode."""
+    s = str(title or "").strip()
+    if not s:
+        return False
+    upper = s.upper()
+    if any(m in upper or m in s for m in PACK_MARKERS):
+        return True
+    if re.search(r"(?i)全\s*\d+\s*[集话話季]|S0?\d\s*[-~]\s*S0?\d|COMPLETE|BATCH|COLLECTION", s):
+        return True
+    for m in PACK_RANGE_RE.finditer(s):
+        start_n, end_n = int(m.group(1)), int(m.group(2))
+        if 1 <= start_n < end_n <= 500 and (end_n - start_n) >= 2:
+            # Avoid misclassifying years like 2024-2026 or bitrates
+            if start_n < 1900 and end_n < 1900:
+                return True
+    if re.search(r"(?i)(?<![A-Z0-9])S0?\d{1,2}(?![A-Z0-9E])", s) and re.search(
+        r"(?i)(?:BDRIP|WEB-?DL|WEBRIP|REMUX)", s
+    ):
+        if extract_episode_number(s, check_pack=False) is None:
+            return True
+    return False
+
+
+def extract_episode_number(title: str, check_pack: bool = True) -> Optional[int]:
+    """Extract a single episode number from a torrent/RSS title; returns None for season packs."""
+    s = str(title or "").strip()
+    if not s:
+        return None
+    if check_pack and is_season_pack(s):
+        return None
+    for pat in SINGLE_EP_PATTERNS:
+        for m in pat.finditer(s):
+            num = int(m.group(1))
+            if num <= 0 or num > 2500:
+                continue
+            if num in (480, 720, 1080, 2160) or (1950 <= num <= 2099):
+                continue
+            return num
+    return None
+
+
+def extract_release_group(title: str) -> str:
+    """Extract normalized fansub/release group name for consistent multi-episode batching."""
+    s = str(title or "").strip()
+    if not s:
+        return "__ungrouped__"
+    pos = 0
+    while pos < len(s):
+        m = re.match(r"^\s*[\[\(【]([^\]\)】]{1,40})[\]\)】]", s[pos:])
+        if not m:
+            break
+        tag = m.group(1).strip()
+        pos += m.end()
+        if tag and not NON_GROUP_TAG_RE.match(tag) and not tag.isdigit():
+            return re.sub(r"\s+", " ", tag).lower()
+    m_tail = re.search(r"-([A-Za-z0-9_]{2,24})(?:\.(?:mkv|mp4))?$", s)
+    if m_tail:
+        return m_tail.group(1).lower()
+    return "__ungrouped__"
+
+
+def select_tv_candidates(
+    candidates: List[Dict[str, Any]],
+    known_episodes: Optional[set[int]] = None,
+    preferred_group: str = "",
+    max_batch: int = 24,
+) -> Tuple[str, List[Dict[str, Any]], str]:
+    """Choose season pack first; otherwise pick one best subgroup and batch all missing episodes E01..latest."""
+    known = set(known_episodes or ())
+    clean = [
+        c
+        for c in candidates
+        if not is_non_feature_media(str(c.get("title") or ""))
+        and not is_disc_image_release(f"{c.get('tag', '')} {c.get('title', '')}")
+    ]
+    if not clean:
+        return "none", [], ""
+
+    packs = [c for c in clean if is_season_pack(str(c.get("title") or ""))]
+    if packs:
+        return "pack", packs[:3], ""
+
+    by_group: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    for c in clean:
+        title = str(c.get("title") or "")
+        ep = extract_episode_number(title)
+        if ep is None or ep in known:
+            continue
+        grp = extract_release_group(title)
+        ep_map = by_group.setdefault(grp, {})
+        prev = ep_map.get(ep)
+        c_score = int(c.get("score") or 0)
+        if any(k in title for k in ("简日", "简中", "简繁", "CHS", "JPSC", "双语", "中字")):
+            c_score += 12
+        if "1080" in title or "2160" in title or "4K" in title.upper():
+            c_score += 8
+        if ".mkv" in title.lower() or "[mkv]" in title.lower():
+            c_score += 3
+        if prev is None or c_score > int(prev.get("_rank_score", -9999)):
+            ep_map[ep] = {**c, "episode_num": ep, "_rank_score": c_score}
+
+    if by_group:
+        pref_norm = (preferred_group or "").strip().lower()
+
+        def _group_rank(item: Tuple[str, Dict[int, Dict[str, Any]]]) -> Tuple[int, int, float]:
+            grp, ep_map = item
+            bonus = 0
+            if pref_norm and grp == pref_norm:
+                bonus += 40
+            if any(pg in grp for pg in PREFERRED_SUBGROUPS):
+                bonus += 20
+            if grp == "__ungrouped__":
+                bonus -= 15
+            avg_score = sum(int(v.get("_rank_score") or 0) for v in ep_map.values()) / max(1, len(ep_map))
+            return (len(ep_map) * 15 + bonus, len(ep_map), avg_score)
+
+        best_group, best_ep_map = max(by_group.items(), key=_group_rank)
+        ordered = [
+            {k: v for k, v in best_ep_map[ep].items() if k != "_rank_score"}
+            for ep in sorted(best_ep_map.keys())[: max(1, max_batch)]
+        ]
+        return "batch_episodes", ordered, best_group
+
+    return "single", clean[:3], ""
+
+
 def matches_subscription_candidate(
     candidate: Dict[str, Any],
     sub_name: str,
@@ -608,8 +792,11 @@ def matches_subscription_candidate(
     season: Optional[int] = None,
     require_hd: bool = True,
 ) -> bool:
-    """Strict title, year, and quality check for automatic subscription fulfillment."""
+    """Strict title, year, disc-image, and quality check for automatic subscription fulfillment."""
     title = str(candidate.get("title") or "")
+    tag = str(candidate.get("tag") or "")
+    if is_non_feature_media(title) or is_disc_image_release(f"{tag} {title}"):
+        return False
     norm_title = _norm_text(title)
     norm_name = _norm_text(sub_name)
     if not norm_name or norm_name not in norm_title:
@@ -823,7 +1010,7 @@ async def search_public_bt_sources(
         "keyword": kw,
         "source": src,
         "total_matched": len(merged),
-        "results": merged[: max(1, min(limit, 20))],
+        "results": merged[: max(1, min(limit, 60))],
         "errors": errors,
     }
 
@@ -923,23 +1110,27 @@ class JyhuiClient:
                 score += 10
             if re.search(r"(?<![A-Z])DV(?![A-Z])", upper) and "HDR" not in upper:
                 score -= 18
+            is_disc = is_disc_image_release(f"{tag} {title}")
+            if is_disc:
+                score -= 60
 
-            items.append(
-                {
-                    "cloud_type": "jyhui",
-                    "source": "jyhui",
-                    "card_title": card_title,
-                    "year": year,
-                    "tag": tag,
-                    "title": title,
-                    "size": size,
-                    "url": magnet,
-                    "magnet": magnet,
-                    "page": page_url,
-                    "score": score,
-                    "action_hint": "submit_115_offline（极影会高码纯净磁力，直接115离线秒离）",
-                }
-            )
+            entry_item: Dict[str, Any] = {
+                "cloud_type": "jyhui",
+                "source": "jyhui",
+                "card_title": card_title,
+                "year": year,
+                "tag": tag,
+                "title": title,
+                "size": size,
+                "url": magnet,
+                "magnet": magnet,
+                "page": page_url,
+                "score": score,
+                "action_hint": "submit_115_offline（极影会高码纯净磁力，直接115离线秒离）",
+            }
+            if is_disc:
+                entry_item["warning"] = "疑似蓝光原盘/BDMV/ISO，不适合 115 STRM 302 播放，请优先选 Remux/WEB-DL/BDRip"
+            items.append(entry_item)
         items.sort(key=lambda x: int(x.get("score") or 0), reverse=True)
         return {"title": card_title, "year": year, "url": page_url, "magnets": items}
 
@@ -2261,12 +2452,23 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "already_complete"})
                 continue
 
-            rec = sub_records.setdefault(sub_key, {"name": name, "tried_keys": [], "fulfilled_at": 0})
+            rec = sub_records.setdefault(
+                sub_key,
+                {"name": name, "tried_keys": [], "fulfilled_at": 0, "downloaded_episodes": [], "preferred_group": ""},
+            )
             rec["name"] = name
             tried_set = set(rec.get("tried_keys") or [])
+            known_eps = {int(e) for e in (rec.get("downloaded_episodes") or []) if str(e).isdigit()}
+            pref_group = str(rec.get("preferred_group") or "")
 
             if rec.get("fulfilled_at", 0):
-                cooldown = 7 * 86400 if mtype == "电影" else 12 * 3600
+                last_mode = str(rec.get("fulfill_mode") or "")
+                if mtype == "电影":
+                    cooldown = 7 * 86400
+                elif last_mode == "pack":
+                    cooldown = 3 * 86400
+                else:
+                    cooldown = 6 * 3600
                 if (now_ts - float(rec["fulfilled_at"])) < cooldown:
                     details.append({"id": sub_id, "name": name, "status": "cooldown_skip"})
                     continue
@@ -2280,7 +2482,7 @@ async def poll_mp_subscriptions_once(
 
             if jyhui_enabled:
                 try:
-                    jy_res = await jyhui_client.search(name, year=year, max_pages=1, limit=6)
+                    jy_res = await jyhui_client.search(name, year=year, max_pages=1, limit=10)
                     for cand in jy_res.get("results") or []:
                         key = _item_key("magnet", cand["url"])
                         if key in tried_set:
@@ -2292,31 +2494,31 @@ async def poll_mp_subscriptions_once(
                 except Exception as exc:
                     logger.debug("Jyhui sub search skipped for %s: %s", name, exc)
 
-            if is_anime or (mtype == "电视剧" and not candidates):
-                # Check Mikanani RSS (anime)
-                if is_anime:
-                    try:
-                        _, xml_text = await fetch_mikan_rss(f"/RSS/Search?searchstr={quote(name)}")
-                        for ep in parse_mikan_rss(xml_text)[:12]:
-                            key = _item_key("magnet", ep["magnet"])
-                            if key in tried_set or is_non_feature_media(ep["title"]):
-                                continue
-                            cand = {
-                                "cloud_type": "mikan",
-                                "title": ep["title"],
-                                "url": ep["magnet"],
-                                "score": 30 if any(p in ep["title"] for p in PACK_MARKERS) else 15,
-                            }
-                            if matches_subscription_candidate(
-                                cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
-                            ):
-                                candidates.append(cand)
-                    except Exception as exc:
-                        logger.debug("Mikan sub search skipped for %s: %s", name, exc)
-
-                # Check DMHY / Nyaa public BT RSS
+            has_tv_pack = mtype == "电视剧" and any(is_season_pack(c["title"]) for c in candidates)
+            if mtype == "电视剧" and (is_anime or not has_tv_pack):
+                # Check Mikanani RSS for all TV/anime subscriptions when no season pack found yet
                 try:
-                    bt_res = await search_public_bt_sources(name, source="all", limit=10)
+                    _, xml_text = await fetch_mikan_rss(f"/RSS/Search?searchstr={quote(name)}")
+                    for ep in parse_mikan_rss(xml_text)[:80]:
+                        key = _item_key("magnet", ep["magnet"])
+                        if key in tried_set or is_non_feature_media(ep["title"]):
+                            continue
+                        cand = {
+                            "cloud_type": "mikan",
+                            "title": ep["title"],
+                            "url": ep["magnet"],
+                            "score": 35 if is_season_pack(ep["title"]) else 15,
+                        }
+                        if matches_subscription_candidate(
+                            cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
+                        ):
+                            candidates.append(cand)
+                except Exception as exc:
+                    logger.debug("Mikan sub search skipped for %s: %s", name, exc)
+
+                # Check DMHY / Nyaa public BT RSS (great for complete season packs & full-series backfill)
+                try:
+                    bt_res = await search_public_bt_sources(name, source="all", limit=40)
                     for row in bt_res.get("results") or []:
                         key = _item_key("magnet", row["magnet"])
                         if key in tried_set:
@@ -2325,7 +2527,7 @@ async def poll_mp_subscriptions_once(
                             "cloud_type": row["source"],
                             "title": row["title"],
                             "url": row["magnet"],
-                            "score": 25 if any(p in row["title"] for p in PACK_MARKERS) else 10,
+                            "score": 30 if is_season_pack(row["title"]) else 12,
                         }
                         if matches_subscription_candidate(
                             cand, sub_name=name, sub_year=year, media_type=mtype, season=season, require_hd=True
@@ -2336,14 +2538,14 @@ async def poll_mp_subscriptions_once(
 
             if len(candidates) > 1:
                 tier_order = (
-                    {"mikan": 0, "dmhy": 1, "nyaa": 1, "jyhui": 2}
-                    if is_anime
-                    else {"jyhui": 0, "dmhy": 1, "nyaa": 1, "mikan": 2}
+                    {"jyhui": 0, "dmhy": 1, "nyaa": 1, "mikan": 2}
+                    if not is_anime
+                    else {"mikan": 0, "dmhy": 0, "nyaa": 1, "jyhui": 2}
                 )
                 candidates.sort(
                     key=lambda c: (
+                        0 if (mtype == "电视剧" and is_season_pack(c["title"])) else 1,
                         tier_order.get(c["cloud_type"], 3),
-                        0 if (mtype == "电视剧" and any(p in c["title"] or p in c["title"].upper() for p in PACK_MARKERS)) else 1,
                         -int(c.get("score") or 0),
                     )
                 )
@@ -2352,13 +2554,27 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "no_hd_match_yet"})
                 continue
 
+            if mtype == "电视剧":
+                tv_mode, selected, chosen_group = select_tv_candidates(
+                    candidates, known_episodes=known_eps, preferred_group=pref_group, max_batch=24
+                )
+                if not selected:
+                    details.append({"id": sub_id, "name": name, "status": "no_new_episodes_yet"})
+                    continue
+            else:
+                tv_mode, selected, chosen_group = "movie", candidates[:3], ""
+
             if dry_run:
-                top = candidates[0]
+                top = selected[0]
                 details.append(
                     {
                         "id": sub_id,
                         "name": name,
                         "status": "dry_run_match",
+                        "mode": tv_mode,
+                        "subgroup": chosen_group,
+                        "count": len(selected) if tv_mode == "batch_episodes" else 1,
+                        "episodes": [c.get("episode_num") for c in selected if c.get("episode_num") is not None],
                         "candidate_type": top["cloud_type"],
                         "candidate_title": top["title"],
                         "candidate_url": top["url"],
@@ -2368,25 +2584,75 @@ async def poll_mp_subscriptions_once(
 
             action_done = False
             last_err = ""
-            for cand in candidates[:3]:
-                ctype = cand["cloud_type"]
-                key = _item_key("magnet", cand["url"])
-                tried_set.add(key)
-                try:
-                    res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
-                    if res.get("code", -1) == 0:
-                        rec["fulfilled_at"] = now_ts
-                        rec["last_title"] = cand["title"]
-                        rec["last_type"] = ctype
-                        fulfilled_count += 1
-                        action_done = True
-                        details.append({"id": sub_id, "name": name, "status": f"offline_{ctype}", "title": cand["title"]})
-                        break
-                    last_err = str(res.get("msg") or res)
-                except Exception as exc:
-                    last_err = str(exc)
+            if tv_mode == "batch_episodes":
+                submitted_eps: List[int] = []
+                submitted_titles: List[str] = []
+                # Submit missing episodes in chunks of 15 to 115 offline
+                for i in range(0, len(selected), 15):
+                    chunk = selected[i : i + 15]
+                    urls = [c["url"] for c in chunk]
+                    try:
+                        res = await mp_client.add_offline_tasks(urls, save_path=DEFAULT_SAVE_PATH)
+                        if res.get("code", -1) == 0:
+                            for c in chunk:
+                                tried_set.add(_item_key("magnet", c["url"]))
+                                if c.get("episode_num") is not None:
+                                    ep_n = int(c["episode_num"])
+                                    known_eps.add(ep_n)
+                                    submitted_eps.append(ep_n)
+                                submitted_titles.append(c["title"])
+                            action_done = True
+                        else:
+                            last_err = str(res.get("msg") or res)
+                    except Exception as exc:
+                        last_err = str(exc)
+                if action_done:
+                    rec["fulfilled_at"] = now_ts
+                    rec["fulfill_mode"] = "batch_episodes"
+                    if chosen_group and chosen_group != "__ungrouped__":
+                        rec["preferred_group"] = chosen_group
+                    rec["downloaded_episodes"] = sorted(known_eps)
+                    rec["last_title"] = submitted_titles[-1] if submitted_titles else ""
+                    rec["last_type"] = selected[0]["cloud_type"]
+                    fulfilled_count += 1
+                    details.append(
+                        {
+                            "id": sub_id,
+                            "name": name,
+                            "status": f"offline_batch_{selected[0]['cloud_type']}",
+                            "subgroup": chosen_group,
+                            "episodes": submitted_eps,
+                            "count": len(submitted_titles),
+                        }
+                    )
+            else:
+                for cand in selected[:3]:
+                    ctype = cand["cloud_type"]
+                    key = _item_key("magnet", cand["url"])
+                    tried_set.add(key)
+                    try:
+                        res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
+                        if res.get("code", -1) == 0:
+                            rec["fulfilled_at"] = now_ts
+                            rec["fulfill_mode"] = tv_mode
+                            rec["last_title"] = cand["title"]
+                            rec["last_type"] = ctype
+                            fulfilled_count += 1
+                            action_done = True
+                            details.append(
+                                {
+                                    "id": sub_id,
+                                    "name": name,
+                                    "status": f"offline_{tv_mode}_{ctype}",
+                                    "title": cand["title"],
+                                }
+                            )
+                            break
+                        last_err = str(res.get("msg") or res)
+                    except Exception as exc:
+                        last_err = str(exc)
 
-            rec["tried_keys"] = list(tried_set)[-40:]
+            rec["tried_keys"] = list(tried_set)[-120:]
             rec["last_checked"] = now_iso
             if not action_done:
                 details.append({"id": sub_id, "name": name, "status": "all_candidates_failed", "error": last_err})
@@ -2796,7 +3062,7 @@ app = FastAPI(title="media-mcp", lifespan=lifespan)
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_jyhui",
-        "description": "【最高质量首选】在极影会 (jyhui.net) 搜索纯净 PT 级 4K/1080P 电影与剧集磁力（含精确文件大小、画质标签、字幕组名称，无压缩包、无火星文），返回磁力后可直接调用 submit_115_offline 秒离入库 Emby。搜热门电影/高分剧集时建议优先查此源，查不到再查 search_pansou_all 或 search_public_bt。",
+        "description": "【电影/剧集最高质量首选】在极影会 (jyhui.net) 搜索纯净 PT 级 4K/1080P 电影与剧集磁力（含精确文件大小、画质标签、字幕组名称，无压缩包、无火星文），返回磁力后优先选单文件 Remux/WEB-DL/BDRip（避开带 warning 的 BDMV/ISO 蓝光原盘）并调用 submit_115_offline 秒离入库 Emby。动漫/日剧查不到时改查 search_mikan_anime 或 search_public_bt。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2962,7 +3228,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mp_subscriptions",
-        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台每小时只从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa，不再走 PanSou 泛搜）自动拉取磁力到 115 离线入库 Emby，并每 15 分钟自动整理 /待整理。",
+        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台只从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa，不再走 PanSou 泛搜）自动拉取单文件高清磁力（自动避开 BDMV/ISO 蓝光原盘）到 115 离线入库 Emby；剧集/动漫优先抓整季合集，无合集则自动锁定同一字幕组一次性批量补齐 E01~最新集并在周更时增量追新。",
         "inputSchema": {
             "type": "object",
             "properties": {
