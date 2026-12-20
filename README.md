@@ -35,3 +35,4 @@ sudo bash nginx/add-site.sh --domain vpn.thpvip.xyz --upstream http://127.0.0.1:
 | Suiji 个人主页书签 | nav.thpvip.xyz | 3015 | [suiji/](suiji/) |
 | 星桥 VPN 客户门户（Remnawave） | v.thpvip.xyz | 3018 | [vpn-portal/](vpn-portal/) |
 | MyDouyin 更新加速镜像 | dl.thpvip.com | 8096 | [mydouyin-dl/](mydouyin-dl/) |
+| 瓜皮发卡（OrbitShop） | ai.thpvip.com | 3019 | [orbit-shop/](orbit-shop/) |

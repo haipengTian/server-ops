@@ -1,0 +1,26 @@
+name: OrbitShop deployment checks
+
+on:
+  push:
+    paths: ['orbit-shop/**', '.github/workflows/orbit-shop-checks.yml']
+  pull_request:
+    paths: ['orbit-shop/**', '.github/workflows/orbit-shop-checks.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and lint
+        run: |
+          find orbit-shop -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          shellcheck -P SCRIPTDIR -x orbit-shop/*.sh
+      - name: Pull-only Compose configuration
+        run: |
+          cp orbit-shop/.env.example orbit-shop/.env
+          trap 'rm -f orbit-shop/.env' EXIT
+          docker compose --env-file orbit-shop/.env -f orbit-shop/docker-compose.yml config --quiet

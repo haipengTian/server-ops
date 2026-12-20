@@ -1,0 +1,118 @@
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${ORBIT_SHOP_DATA_DIR:?先运行 init.sh}/postgres:/var/lib/postgresql/data:Z
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_DB: ${POSTGRES_DB:-orbit_shop}
+      POSTGRES_USER: ${POSTGRES_USER:-orbitshop}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?先运行 init.sh 生成数据库密码}
+      TZ: ${TZ:-Asia/Shanghai}
+    command: [postgres, -c, max_connections=60, -c, shared_buffers=128MB]
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    cpus: ${POSTGRES_CPUS:-1}
+    pids_limit: 256
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" && psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1" >/dev/null'
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 45s
+    networks: [internal]
+
+  backend:
+    image: ${ORBIT_SHOP_BACKEND_IMAGE:?先运行 init.sh 设置后端镜像}
+    restart: unless-stopped
+    init: true
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVER_ADDR: ":8080"
+      APP_ENV: production
+      APP_BASE_URL: ${ORBIT_SHOP_ORIGIN:?先运行 init.sh 配置公网来源}
+      API_PUBLIC_URL: ${ORBIT_SHOP_ORIGIN:?先运行 init.sh 配置公网来源}
+      COOKIE_SECURE: "true"
+      CORS_ALLOWED_ORIGINS: ${ORBIT_SHOP_ORIGIN:?先运行 init.sh 配置公网来源}
+      DB_DRIVER: postgres
+      DB_DSN: "host=postgres user=${POSTGRES_USER:-orbitshop} password=${POSTGRES_PASSWORD:?缺少数据库密码} dbname=${POSTGRES_DB:-orbit_shop} port=5432 sslmode=disable TimeZone=Asia/Shanghai"
+      APP_MASTER_KEY: ${APP_MASTER_KEY:?缺少主加密密钥 APP_MASTER_KEY}
+      ADMIN_INIT_USERNAME: ${ADMIN_INIT_USERNAME:-admin}
+      ADMIN_INIT_PASSWORD: ${ADMIN_INIT_PASSWORD:?缺少初始管理员密码}
+      ORBITCARD_BASE_URL: ${ORBITCARD_BASE_URL:-https://orbitcard.cc}
+      ORBITCARD_API_KEY: ${ORBITCARD_API_KEY:-}
+      ORBITCARD_API_SECRET: ${ORBITCARD_API_SECRET:-}
+      ORBITCARD_PROXY_URL: ${ORBITCARD_PROXY_URL:-}
+      SUBSCRIPTION_MAX_CONCURRENCY: ${SUBSCRIPTION_MAX_CONCURRENCY:-5}
+      TZ: ${TZ:-Asia/Shanghai}
+    mem_limit: ${BACKEND_MEM_LIMIT:-512m}
+    cpus: ${BACKEND_CPUS:-1}
+    pids_limit: 256
+    stop_grace_period: 30s
+    logging: *logging
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'wget -qO- -T 5 http://127.0.0.1:8080/api/v1/health | grep -q ''"status":"ok"'''
+      interval: 15s
+      timeout: 6s
+      retries: 12
+      start_period: 20s
+    networks: [internal]
+
+  frontend:
+    image: ${ORBIT_SHOP_FRONTEND_IMAGE:?先运行 init.sh 设置前端镜像}
+    restart: unless-stopped
+    init: true
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${ORBIT_SHOP_HOST_PORT:-3019}:3012"
+    environment:
+      NODE_ENV: production
+      HOSTNAME: "0.0.0.0"
+      PORT: "3012"
+      BACKEND_INTERNAL_URL: http://backend:8080
+      TZ: ${TZ:-Asia/Shanghai}
+    mem_limit: ${FRONTEND_MEM_LIMIT:-512m}
+    cpus: ${FRONTEND_CPUS:-1}
+    pids_limit: 256
+    stop_grace_period: 30s
+    logging: *logging
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          (async () => {
+            const base = 'http://127.0.0.1:3012';
+            const home = await fetch(base + '/', { signal: AbortSignal.timeout(5000) });
+            if (!home.ok) process.exit(1);
+            const health = await fetch(base + '/api/v1/health', { signal: AbortSignal.timeout(5000) });
+            if (!health.ok) process.exit(1);
+            const hJson = await health.json();
+            if (!hJson.data || hJson.data.status !== 'ok') process.exit(1);
+            const adminApi = await fetch(base + '/api/v1/admin/dashboard', { signal: AbortSignal.timeout(5000) });
+            if (adminApi.status !== 401) process.exit(1);
+          })().catch(() => process.exit(1));
+      interval: 20s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge
