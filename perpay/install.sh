@@ -11,7 +11,8 @@ load_env
 ensure_data_dirs
 
 docker pull "$PERPAY_IMAGE"
-compose up -d --force-recreate --wait
+compose up -d --force-recreate --wait app
+compose up -d --force-recreate backup
 printf '%s\n' "$PERPAY_IMAGE" > "$PERPAY_DATA_DIR/state/current-image"
 
 printf 'PerPay 容器已启动并通过健康检查（127.0.0.1:%s）\n' "$PERPAY_HOST_PORT"

@@ -12,9 +12,9 @@ services:
     ports:
       - "127.0.0.1:${PERPAY_HOST_PORT:-6190}:6190"
     volumes:
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:Z
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:z
     environment:
       PERPAY_SECRETS_DIR: "/run/perpay-secrets"
       PERPAY_PUBLIC_URL: ${PERPAY_ORIGIN:?先运行 init.sh 配置公网来源}
@@ -55,8 +55,8 @@ services:
       app:
         condition: service_healthy
     volumes:
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:ro,Z
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:ro,z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:z
     environment:
       PERPAY_DATA_DIR: "/data"
       PERPAY_BACKUP_DIR: "/backups"
@@ -86,9 +86,9 @@ services:
     network_mode: none
     entrypoint: [node, dist/backup/runner.js]
     volumes:
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:Z
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
-      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:ro,Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:ro,z
     environment:
       PERPAY_DATA_DIR: "/data"
       PERPAY_BACKUP_DIR: "/backups"
