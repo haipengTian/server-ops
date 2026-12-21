@@ -36,3 +36,4 @@ sudo bash nginx/add-site.sh --domain vpn.thpvip.xyz --upstream http://127.0.0.1:
 | 星桥 VPN 客户门户（Remnawave） | v.thpvip.xyz | 3018 | [vpn-portal/](vpn-portal/) |
 | MyDouyin 更新加速镜像 | dl.thpvip.com | 8096 | [mydouyin-dl/](mydouyin-dl/) |
 | 瓜皮发卡（OrbitShop） | ai.thpvip.com | 3019 | [orbit-shop/](orbit-shop/) |
+| PerPay 个人支付宝收款网关 | pay.thpvip.com | 6190 | [perpay/](perpay/) |

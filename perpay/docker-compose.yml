@@ -1,0 +1,97 @@
+services:
+  app:
+    image: ${PERPAY_IMAGE:-ghcr.io/mashiro0619/perpay:latest}
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    ports:
+      - "127.0.0.1:${PERPAY_HOST_PORT:-6190}:6190"
+    volumes:
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:Z
+    environment:
+      PERPAY_SECRETS_DIR: "/run/perpay-secrets"
+      PERPAY_PUBLIC_URL: ${PERPAY_ORIGIN:?先运行 init.sh 配置公网来源}
+      PERPAY_TRUSTED_PROXY_CIDRS: ${PERPAY_TRUSTED_PROXY_CIDRS:-127.0.0.1/32,172.16.0.0/12}
+      PERPAY_SETUP_TOKEN_ENABLED: ${PERPAY_SETUP_TOKEN_ENABLED:-true}
+      TZ: ${TZ:-Asia/Shanghai}
+    mem_limit: ${PERPAY_APP_MEM_LIMIT:-512m}
+    cpus: ${PERPAY_APP_CPUS:-1}
+    pids_limit: 256
+    stop_grace_period: 30s
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:6190/healthz',{signal:AbortSignal.timeout(4000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  backup:
+    image: ${PERPAY_IMAGE:-ghcr.io/mashiro0619/perpay:latest}
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    network_mode: none
+    command: [node, dist/backup/runner.js, schedule]
+    depends_on:
+      app:
+        condition: service_healthy
+    volumes:
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:ro,Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
+    environment:
+      PERPAY_DATA_DIR: "/data"
+      PERPAY_BACKUP_DIR: "/backups"
+      TZ: ${TZ:-Asia/Shanghai}
+    mem_limit: ${PERPAY_BACKUP_MEM_LIMIT:-256m}
+    cpus: ${PERPAY_BACKUP_CPUS:-0.5}
+    pids_limit: 128
+    stop_grace_period: 30s
+    logging: *logging
+    healthcheck:
+      test: [CMD, node, dist/backup/runner.js, probe]
+      interval: 5m
+      timeout: 10s
+      start_period: 2m
+      retries: 3
+
+  maintenance:
+    image: ${PERPAY_IMAGE:-ghcr.io/mashiro0619/perpay:latest}
+    profiles: [maintenance]
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    network_mode: none
+    entrypoint: [node, dist/backup/runner.js]
+    volumes:
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/data:/data:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/backups:/backups:Z
+      - ${PERPAY_DATA_DIR:?先运行 init.sh}/secrets:/run/perpay-secrets:ro,Z
+    environment:
+      PERPAY_DATA_DIR: "/data"
+      PERPAY_BACKUP_DIR: "/backups"
+      PERPAY_SECRETS_DIR: "/run/perpay-secrets"
+      TZ: ${TZ:-Asia/Shanghai}
+    logging: *logging

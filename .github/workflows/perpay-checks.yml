@@ -1,0 +1,26 @@
+name: PerPay deployment checks
+
+on:
+  push:
+    paths: ['perpay/**', '.github/workflows/perpay-checks.yml']
+  pull_request:
+    paths: ['perpay/**', '.github/workflows/perpay-checks.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and lint
+        run: |
+          find perpay -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          shellcheck -P SCRIPTDIR -x perpay/*.sh
+      - name: Pull-only Compose configuration
+        run: |
+          cp perpay/.env.example perpay/.env
+          trap 'rm -f perpay/.env' EXIT
+          docker compose --env-file perpay/.env -f perpay/docker-compose.yml config --quiet
