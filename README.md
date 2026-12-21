@@ -37,3 +37,4 @@ sudo bash nginx/add-site.sh --domain vpn.thpvip.xyz --upstream http://127.0.0.1:
 | MyDouyin 更新加速镜像 | dl.thpvip.com | 8096 | [mydouyin-dl/](mydouyin-dl/) |
 | 瓜皮发卡（OrbitShop） | ai.thpvip.com | 3019 | [orbit-shop/](orbit-shop/) |
 | PerPay 个人支付宝收款网关 | pay.thpvip.com | 6190 | [perpay/](perpay/) |
+| ChatGPT Session 一键导出 | session.thpvip.com | 3021 | [get-session/](get-session/) |

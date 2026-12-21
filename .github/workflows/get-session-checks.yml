@@ -1,0 +1,26 @@
+name: GetSession deployment checks
+
+on:
+  push:
+    paths: ['get-session/**', '.github/workflows/get-session-checks.yml']
+  pull_request:
+    paths: ['get-session/**', '.github/workflows/get-session-checks.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and lint
+        run: |
+          find get-session -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          shellcheck -P SCRIPTDIR -x get-session/*.sh
+      - name: Pull-only Compose configuration
+        run: |
+          cp get-session/.env.example get-session/.env
+          trap 'rm -f get-session/.env' EXIT
+          docker compose --env-file get-session/.env -f get-session/docker-compose.yml config --quiet

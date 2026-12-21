@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#fbfbfd" />
+  <title>ChatGPT Session · 一键导出</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- Apple Keynote 氛围光幕 -->
+  <div class="stage-bg" aria-hidden="true">
+    <div class="aurora aurora-a"></div>
+    <div class="aurora aurora-b"></div>
+    <div class="aurora aurora-c"></div>
+  </div>
+
+  <!-- 顶部悬浮灵动岛（实时状态反馈） -->
+  <div class="island-dock">
+    <div id="dynamicIsland" class="dynamic-island" role="status" aria-live="polite">
+      <span id="islandDot" class="island-dot"></span>
+      <span id="islandText" class="island-text">纯本地运行 · 零数据上传</span>
+    </div>
+  </div>
+
+  <!-- 极简玻璃顶栏 -->
+  <nav class="navbar">
+    <div class="nav-inner">
+      <div class="nav-brand">
+        <span class="nav-logo" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"></path>
+            <path d="M12 12l8-4.5"></path>
+            <path d="M12 12v9"></path>
+            <path d="M12 12L4 7.5"></path>
+          </svg>
+        </span>
+        <span class="nav-title">Session</span>
+      </div>
+
+      <button id="themeToggle" class="theme-pill" type="button" aria-label="切换浅色或深色外观">
+        <svg class="ic-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+        <svg class="ic-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+        <span id="themeLabel">深色外观</span>
+      </button>
+    </div>
+  </nav>
+
+  <main class="page">
+    <!-- Keynote Hero -->
+    <header class="hero reveal" style="--delay: 0ms">
+      <div class="eyebrow">CHATGPT SESSION EXPORTER</div>
+      <h1>
+        获取你的 Session，<br />
+        <span class="iridescent-text">轻点一下，即刻导出。</span>
+      </h1>
+      <p class="hero-sub">
+        零插件，纯本地运行。完整支持 Windows、macOS、iOS 与 Android，直接复用你已登录的 ChatGPT 官网状态导出 <code>.txt</code>。
+      </p>
+
+      <!-- iOS / macOS 液态玻璃四端滑动切换栏（支持点击与按住拖拽） -->
+      <div id="platformBar" class="platform-bar liquid-glass" role="tablist" aria-label="选择你的设备平台">
+        <div id="segThumb" class="seg-thumb" aria-hidden="true">
+          <span class="seg-glint"></span>
+        </div>
+        <button class="seg-btn" type="button" role="tab" data-platform="macos" aria-selected="false">macOS</button>
+        <button class="seg-btn" type="button" role="tab" data-platform="windows" aria-selected="false">Windows</button>
+        <button class="seg-btn" type="button" role="tab" data-platform="ios" aria-selected="false">iOS</button>
+        <button class="seg-btn" type="button" role="tab" data-platform="android" aria-selected="false">Android</button>
+      </div>
+    </header>
+
+    <!-- 方法 1 & 方法 2 双卡（移动端仅居中展示方法 2） -->
+    <section id="methodsGrid" class="methods-grid">
+      <!-- 方法 1：书签一键自动化（仅 macOS / Windows） -->
+      <article id="method1Card" class="card card-spotlight reveal" style="--delay: 90ms">
+        <div class="card-top">
+          <div class="card-kicker">
+            <span class="kicker-num">方法 1</span>
+            <span class="kicker-pill kicker-blue">推荐 · 一键自动化</span>
+          </div>
+          <h2>书签栏一键导出</h2>
+          <p id="m1Subtitle" class="card-desc">
+            一次添加到书签，之后在 ChatGPT 页面轻点书签，即可自动识别登录状态并导出完整 <code>.txt</code>。
+          </p>
+        </div>
+
+        <!-- 桌面端拖拽舞台（macOS / Windows） -->
+        <div id="desktopDragPanel" class="stage-box">
+          <div class="stage-caption">
+            <svg class="arrow-bounce" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 19V5"></path>
+              <path d="M5 12l7-7 7 7"></path>
+            </svg>
+            <span id="dragTopLabel">按住下方胶囊，直接拖到浏览器书签栏</span>
+          </div>
+
+          <a id="bookmarkletLink" class="magic-pill" href="javascript:void(0)" draggable="true" title="按住拖动到浏览器书签栏">
+            <span class="magic-glow" aria-hidden="true"></span>
+            <span class="drag-handle" aria-hidden="true">
+              <svg width="14" height="16" viewBox="0 0 14 16" fill="currentColor">
+                <circle cx="4" cy="3" r="1.45"></circle>
+                <circle cx="10" cy="3" r="1.45"></circle>
+                <circle cx="4" cy="8" r="1.45"></circle>
+                <circle cx="10" cy="8" r="1.45"></circle>
+                <circle cx="4" cy="13" r="1.45"></circle>
+                <circle cx="10" cy="13" r="1.45"></circle>
+              </svg>
+            </span>
+            <span class="drag-divider" aria-hidden="true"></span>
+            <span class="magic-label">导出 ChatGPT Session</span>
+            <svg class="magic-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+          </a>
+
+          <div class="stage-foot">
+            <span class="shortcut-line">
+              显示书签栏：<kbd id="shortcutKey">⌘ ⇧ B</kbd>
+            </span>
+            <button id="copyScriptBtnDesktop" class="link-action" type="button">
+              复制代码手动添加
+            </button>
+          </div>
+        </div>
+
+        <!-- 智能状态流说明 -->
+        <div class="status-preview">
+          <div class="preview-row">
+            <span class="state-badge state-warn">未登录</span>
+            <p>自动提醒尚未登录，并立即跳转至 <code>chatgpt.com</code></p>
+          </div>
+          <div class="preview-row">
+            <span class="state-badge state-ready">已登录</span>
+            <p>自动导出 <code>.txt</code>，并提醒“session信息请勿轻易转发他人”</p>
+          </div>
+        </div>
+
+        <div class="card-actions">
+          <a class="btn btn-primary" href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">
+            <span>前往 ChatGPT 官网</span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 17L17 7"></path>
+              <path d="M7 7h10v10"></path>
+            </svg>
+          </a>
+        </div>
+      </article>
+
+      <!-- 方法 2：快速粘贴导出 -->
+      <article id="method2Card" class="card card-spotlight reveal" style="--delay: 170ms">
+        <div class="card-top">
+          <div class="card-kicker">
+            <span class="kicker-num">方法 2</span>
+            <span class="kicker-pill kicker-neutral">免配置 · 全端通用</span>
+          </div>
+          <h2>打开接口页，粘贴即导出</h2>
+          <p class="card-desc">
+            无需设置书签，手机与电脑通用。复制官方 Session 页面全部内容后粘贴即可自动校验并生成 <code>.txt</code>。
+          </p>
+        </div>
+
+        <div class="quick-pair">
+          <a class="btn btn-tinted" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">
+            <span>1. 打开 Session 页面</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 17L17 7"></path>
+              <path d="M7 7h10v10"></path>
+            </svg>
+          </a>
+          <a class="btn btn-subtle" href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">
+            <span>官网登录</span>
+          </a>
+        </div>
+
+        <div class="editor-shell">
+          <div class="editor-head">
+            <span class="editor-title">2. 粘贴全部页面内容</span>
+            <div class="editor-tools">
+              <button id="pasteClipBtn" class="mini-pill-btn" type="button">一键粘贴</button>
+              <button id="clearInputBtn" class="mini-pill-btn hidden" type="button">清空</button>
+            </div>
+          </div>
+          <textarea
+            id="manualInput"
+            class="code-field"
+            rows="6"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder='将 https://chatgpt.com/api/auth/session 页面的完整 JSON 粘贴到这里...'
+          ></textarea>
+        </div>
+
+        <div id="manualStatus" class="live-status hidden" aria-live="polite"></div>
+
+        <div class="card-actions">
+          <button id="manualExportBtn" class="btn btn-ink" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span>导出 Session (.txt)</span>
+          </button>
+        </div>
+      </article>
+    </section>
+
+    <!-- 底部极简隐私栏 -->
+    <footer class="footer-note reveal" style="--delay: 240ms">
+      <div class="footer-badge">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+        <span>所有操作均在当前设备本地完成 · <strong>session信息请勿轻易转发他人</strong></span>
+      </div>
+    </footer>
+  </main>
+
+  <!-- Apple 风格毛玻璃成功弹窗 -->
+  <div id="noticeModal" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="sheet-card">
+      <div class="sheet-ring" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="20 6 9 17 4 12"></polyline>
+        </svg>
+      </div>
+      <h3 id="modalTitle">获取并导出成功</h3>
+      <p id="modalFileName" class="sheet-file"></p>
+      <div class="sheet-warning">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+          <line x1="12" y1="9" x2="12" y2="13"></line>
+          <line x1="12" y1="17" x2="12.01" y2="17"></line>
+        </svg>
+        <span>session信息请勿轻易转发他人</span>
+      </div>
+      <div class="sheet-actions">
+        <button id="shareFileBtn" class="btn btn-tinted hidden" type="button">通过系统分享 / 存到文件</button>
+        <button id="closeModalBtn" class="btn btn-primary" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
