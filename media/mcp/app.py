@@ -36,7 +36,7 @@ ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -1377,6 +1377,101 @@ def format_115_offline_status(status: Any) -> str:
     }.get(code, f"未知({code})")
 
 
+def parse_episode_spec(spec: str) -> set[int]:
+    """Parse episode range specs like '146-161', '201-209,211-219', '1~12 15' into a set of episode ints."""
+    raw = (spec or "").strip()
+    if not raw:
+        return set()
+    out: set[int] = set()
+    tokens = [t.strip() for t in re.split(r"[,，;；\s]+", raw) if t.strip()]
+    for tok in tokens:
+        clean = re.sub(r"(?i)^(?:EP|E|第)|[集话話回]$", "", tok).strip()
+        m_range = re.fullmatch(r"0*(\d{1,4})\s*(?:-|~|～|到|至)\s*(?:(?i:EP|E|第))?0*(\d{1,4})", clean)
+        if m_range:
+            a, b = int(m_range.group(1)), int(m_range.group(2))
+            if a > b:
+                a, b = b, a
+            if 1 <= a <= 3000 and (b - a) <= 1000:
+                out.update(range(a, b + 1))
+            continue
+        m_single = re.fullmatch(r"0*(\d{1,4})", clean)
+        if m_single:
+            n = int(m_single.group(1))
+            if 1 <= n <= 3000:
+                out.add(n)
+    return out
+
+
+def format_episode_ranges(nums: Any) -> List[str]:
+    """Format an iterable of episode integers into compact human-readable ranges like ['1-145', '162-194']."""
+    sorted_nums = sorted({int(x) for x in nums if isinstance(x, int) and x > 0})
+    if not sorted_nums:
+        return []
+    out: List[str] = []
+    start = prev = sorted_nums[0]
+    for n in sorted_nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            out.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = n
+    out.append(f"{start}-{prev}" if start != prev else str(start))
+    return out
+
+
+def extract_episode_numbers_from_filename(name: str, allow_range: bool = False) -> set[int]:
+    """Extract episode integer(s) covered by a video, archive, or folder name."""
+    raw = (name or "").strip()
+    if not raw:
+        return set()
+    ext = Path(raw).suffix.lower()
+    stem = Path(raw).stem.strip() if ext in (VIDEO_EXTS | ARCHIVE_EXTS) else raw
+    if not stem:
+        return set()
+
+    # 1. Range patterns (primarily for archive packs like 201-211.zip or subdirs like 01-138 / E146-E161)
+    if allow_range or ext in ARCHIVE_EXTS:
+        cleaned_r = QUALITY_STRIP_RE.sub(" ", stem)
+        m_rng = re.search(
+            r"(?i)(?:第|EP?|Episode)?\s*0*(\d{1,4})\s*(?:-|~|～|到|至)\s*(?:EP?|Episode)?\s*0*(\d{1,4})(?:\s*[集话話回])?",
+            cleaned_r,
+        )
+        if m_rng:
+            a, b = int(m_rng.group(1)), int(m_rng.group(2))
+            if 1 <= a < b <= 2500 and (b - a) <= 500 and not (1950 <= a <= 2035 and 1950 <= b <= 2035):
+                return set(range(a, b + 1))
+
+    # 2. Explicit SxxExxx marker
+    m_se = re.search(r"(?i)(?<![A-Z0-9])S0*\d{1,2}\s*[._ -]*E0*(\d{1,4})(?![A-Z0-9])", stem)
+    if m_se:
+        n = int(m_se.group(1))
+        return {n} if 1 <= n <= 2500 else set()
+
+    # 3. Explicit Chinese/English episode marker
+    m_ep = re.search(r"第\s*0*(\d{1,4})\s*[集话話回]", stem)
+    if not m_ep:
+        m_ep = re.search(r"(?i)(?<![A-Z])(?:EP|Episode|E)0*(\d{1,4})(?![A-Z0-9])", stem)
+    if m_ep:
+        n = int(m_ep.group(1))
+        return {n} if 1 <= n <= 2500 else set()
+
+    # 4. Naked / quality-tagged episode number (e.g. '146 4K.mp4', '169_4K-.mp4', 'LS S02 4K 01.mp4', '172.mkv')
+    cleaned = QUALITY_STRIP_RE.sub(" ", stem)
+    cleaned = re.sub(r"(?i)(?<![A-Z0-9])S0*\d{1,2}(?![A-Z0-9])", " ", cleaned)
+    cleaned = re.sub(r"[\[\(（【][^\]\)）】]{0,30}[\]\)）】]", " ", cleaned)
+    nums = [int(n) for n in re.findall(r"(?<!\d)(\d{1,4})(?!\d)", cleaned)]
+    nums = [n for n in nums if 1 <= n <= 2500 and not (1950 <= n <= 2035)]
+    if len(nums) == 1:
+        return {nums[0]}
+    if len(nums) > 1:
+        tail_m = re.search(r"(\d{1,4})\s*[-_.\s]*$", cleaned)
+        if tail_m:
+            cand = int(tail_m.group(1))
+            if 1 <= cand <= 2500 and not (1950 <= cand <= 2035):
+                return {cand}
+    return set()
+
+
 ALLOWED_115_ROOTS = ("待整理", "媒体库")
 QUALITY_STRIP_RE = re.compile(
     r"(?i)(?:(?<![A-Z0-9])(?:2160p|1080p|720p|480p|4K|8K|60fps|120fps|10bit|8bit|HDR10\+?|HDR|SDR|DV|DoVi|"
@@ -2241,10 +2336,55 @@ class QuarkClient:
             cur_fid = matched
         return cur_fid
 
-    async def inspect_share(self, share_url: str, passcode: str = "") -> Dict[str, Any]:
-        """Verify whether a Quark share link is alive and inspect its real files (detecting nested zips/ads/videos)."""
+    async def _resolve_share_subpath(
+        self,
+        client: httpx.AsyncClient,
+        pwd_id: str,
+        stoken: str,
+        start_pdir: str,
+        start_items: List[Dict[str, Any]],
+        sub_path: str,
+    ) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+        """Navigate into a relative sub_path inside a Quark share."""
+        segs = [s.strip() for s in (sub_path or "").replace("\\", "/").split("/") if s.strip()]
+        if not segs:
+            return start_pdir, start_items, []
+        cur_pdir = start_pdir
+        cur_items = start_items
+        traversed: List[str] = []
+        for seg in segs:
+            dirs = [it for it in cur_items if it.get("dir") and it.get("fid")]
+            hit = next((it for it in dirs if str(it.get("file_name") or "").strip() == seg), None)
+            if not hit:
+                seg_low = seg.lower()
+                cands = [it for it in dirs if seg_low in str(it.get("file_name") or "").lower()]
+                if len(cands) == 1:
+                    hit = cands[0]
+                elif cands:
+                    cands.sort(key=lambda x: len(str(x.get("file_name") or "")))
+                    hit = cands[0]
+            if not hit:
+                avail = [str(it.get("file_name") or "") for it in dirs[:12]]
+                raise RuntimeError(f"夸克分享内未找到子目录 `{seg}`（当前可选目录：{avail}）")
+            cur_pdir = str(hit["fid"])
+            traversed.append(str(hit.get("file_name") or seg))
+            cur_items = await self._share_detail(client, pwd_id, stoken, cur_pdir)
+        return cur_pdir, cur_items, traversed
+
+    async def inspect_share(
+        self,
+        share_url: str,
+        passcode: str = "",
+        sub_path: str = "",
+        target_episodes: str = "",
+        max_dirs: int = 25,
+    ) -> Dict[str, Any]:
+        """Verify Quark share liveness, walk subfolders (with pagination), summarize episode ranges, and check target episodes."""
         pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        req_eps = parse_episode_spec(target_episodes)
+        dir_budget = max(3, min(int(max_dirs or 25), 40))
+
+        async with httpx.AsyncClient(timeout=25.0) as client:
             tok_resp = await client.post(
                 f"{self.BASE}/1/clouddrive/share/sharepage/token",
                 headers=self._headers(),
@@ -2269,85 +2409,177 @@ class QuarkClient:
             unwrapped: List[str] = []
             for _ in range(2):
                 if len(items) == 1 and items[0].get("dir"):
-                    unwrapped.append(str(items[0].get("file_name") or ""))
+                    first_name = str(items[0].get("file_name") or "")
+                    # Don't auto-unwrap if caller explicitly targets this outer folder name via sub_path
+                    if sub_path.strip() and sub_path.strip().strip("/").split("/")[0] == first_name:
+                        break
+                    unwrapped.append(first_name)
                     pdir = str(items[0]["fid"])
                     items = await self._share_detail(client, pwd_id, stoken, pdir)
                 else:
                     break
+
+            traversed_sub: List[str] = []
+            if sub_path.strip():
+                pdir, items, traversed_sub = await self._resolve_share_subpath(
+                    client, pwd_id, stoken, pdir, items, sub_path
+                )
 
             video_count = 0
             archive_count = 0
             dir_count = 0
             junk_count = 0
             nested_archive_dirs: List[str] = []
+            video_eps: set[int] = set()
+            archive_eps: set[int] = set()
+            dirs_summary: List[Dict[str, Any]] = []
             samples: List[Dict[str, Any]] = []
-            peeked_dirs = 0
+            matched_sub_paths: set[str] = set()
+            scanned_dirs = 0
 
-            for it in items:
-                fname = str(it.get("file_name") or "").strip()
-                is_dir = bool(it.get("dir"))
-                sz = int(it.get("size") or 0)
-                ext = Path(fname).suffix.lower()
-                if is_dir:
-                    dir_count += 1
-                    entry: Dict[str, Any] = {"type": "dir", "name": fname}
-                    if peeked_dirs < 3:
-                        peeked_dirs += 1
-                        try:
-                            sub = await self._share_detail(client, pwd_id, stoken, str(it["fid"]))
-                            sub_names = [str(s.get("file_name") or "") for s in sub[:6]]
-                            sub_zips = sum(1 for s in sub if not s.get("dir") and Path(str(s.get("file_name") or "")).suffix.lower() in ARCHIVE_EXTS)
-                            sub_vids = sum(1 for s in sub if not s.get("dir") and Path(str(s.get("file_name") or "")).suffix.lower() in VIDEO_EXTS)
-                            entry["inside_count"] = len(sub)
-                            entry["inside_videos"] = sub_vids
-                            entry["inside_archives"] = sub_zips
-                            entry["inside_sample"] = sub_names[:4]
-                            if sub_zips > 0:
-                                archive_count += sub_zips
-                                nested_archive_dirs.append(fname)
-                            video_count += sub_vids
-                        except Exception:
-                            pass
-                    if len(samples) < 15:
-                        samples.append(entry)
-                else:
-                    if ext in VIDEO_EXTS:
-                        video_count += 1
-                    elif ext in ARCHIVE_EXTS:
-                        archive_count += 1
-                    elif is_quark_junk_ad(fname):
-                        junk_count += 1
-                    if len(samples) < 15:
-                        samples.append({"type": "file", "name": fname, "size": _format_size(sz)})
+            async def _walk(cur_items: List[Dict[str, Any]], rel_prefix: str, depth: int) -> None:
+                nonlocal video_count, archive_count, dir_count, junk_count, scanned_dirs
+                local_vids = 0
+                local_zips = 0
+                local_v_eps: set[int] = set()
+                local_a_eps: set[int] = set()
+                local_samples: List[str] = []
+                subdirs: List[Tuple[str, str]] = []
+
+                for it in cur_items:
+                    fname = str(it.get("file_name") or "").strip()
+                    is_dir = bool(it.get("dir"))
+                    sz = int(it.get("size") or 0)
+                    ext = Path(fname).suffix.lower()
+                    if is_dir:
+                        if depth == 0:
+                            dir_count += 1
+                        if it.get("fid"):
+                            subdirs.append((str(it["fid"]), fname))
+                    else:
+                        if ext in VIDEO_EXTS:
+                            video_count += 1
+                            local_vids += 1
+                            ep_hits = extract_episode_numbers_from_filename(fname, allow_range=False)
+                            video_eps.update(ep_hits)
+                            local_v_eps.update(ep_hits)
+                            if req_eps and (ep_hits & req_eps):
+                                matched_sub_paths.add(rel_prefix or "/")
+                        elif ext in ARCHIVE_EXTS:
+                            archive_count += 1
+                            local_zips += 1
+                            ep_hits = extract_episode_numbers_from_filename(fname, allow_range=True)
+                            archive_eps.update(ep_hits)
+                            local_a_eps.update(ep_hits)
+                            if req_eps and (ep_hits & req_eps):
+                                matched_sub_paths.add(rel_prefix or "/")
+                        elif is_quark_junk_ad(fname):
+                            junk_count += 1
+                        if len(local_samples) < 5:
+                            local_samples.append(fname)
+                        if depth == 0 and len(samples) < 25:
+                            samples.append({"type": "file", "name": fname, "size": _format_size(sz)})
+
+                if depth > 0:
+                    if local_zips > 0 and rel_prefix:
+                        nested_archive_dirs.append(rel_prefix)
+                    if len(dirs_summary) < 30:
+                        dirs_summary.append(
+                            {
+                                "sub_path": rel_prefix,
+                                "items": len(cur_items),
+                                "videos": local_vids,
+                                "archives": local_zips,
+                                "video_episode_ranges": format_episode_ranges(local_v_eps),
+                                "archive_episode_ranges": format_episode_ranges(local_a_eps),
+                                "sample": local_samples[:4],
+                            }
+                        )
+
+                if depth >= 3:
+                    return
+                for sfid, sname in subdirs:
+                    if scanned_dirs >= dir_budget:
+                        break
+                    scanned_dirs += 1
+                    child_rel = f"{rel_prefix}/{sname}" if rel_prefix else sname
+                    try:
+                        sub_items = await self._share_detail(client, pwd_id, stoken, sfid)
+                        await _walk(sub_items, child_rel, depth + 1)
+                    except Exception:
+                        pass
+
+            await _walk(items, "", 0)
+
+        ep_ranges = format_episode_ranges(video_eps)
+        arch_ranges = format_episode_ranges(archive_eps)
+
+        target_check: Optional[Dict[str, Any]] = None
+        if req_eps:
+            matched_v = req_eps & video_eps
+            matched_a = (req_eps - video_eps) & archive_eps
+            missing = req_eps - video_eps - archive_eps
+            target_check = {
+                "requested": format_episode_ranges(req_eps),
+                "requested_count": len(req_eps),
+                "matched_video_count": len(matched_v),
+                "matched_video_ranges": format_episode_ranges(matched_v),
+                "matched_archive_count": len(matched_a),
+                "matched_archive_ranges": format_episode_ranges(matched_a),
+                "missing_count": len(missing),
+                "missing_ranges": format_episode_ranges(missing),
+                "fully_covered": len(missing) == 0,
+                "matched_sub_paths": sorted(matched_sub_paths),
+            }
 
         if not items or (video_count == 0 and archive_count == 0 and dir_count == 0):
             verdict = "junk_or_empty"
             advice = "链接为空或仅含广告/文档，请跳过换下一个链接。"
+        elif target_check and target_check["matched_video_count"] == 0 and target_check["matched_archive_count"] == 0:
+            verdict = "missing_target_episodes"
+            advice = (
+                f"链接存活（视频区间 {ep_ranges or ['无']}，压缩包区间 {arch_ranges or ['无']}），"
+                f"但不包含目标集 {target_check['requested']}，请跳过换链。"
+            )
+        elif target_check and target_check["fully_covered"] and target_check["matched_archive_count"] == 0:
+            verdict = "target_episodes_ready"
+            advice = (
+                f"目标集 {target_check['requested']} 全部命中纯净视频！"
+                f"可直接调用 transfer_quark_share(..., episodes=\"{target_episodes.strip()}\", season=1) 精准只转存缺失集。"
+            )
         elif archive_count > 0 and video_count == 0:
             verdict = "archives_only"
-            advice = f"内含 {archive_count} 个压缩包（如 {nested_archive_dirs[:3]}），转存时请设置 auto_extract=true 自动云解压，或优先寻找无压缩包链接。"
+            advice = f"内含 {archive_count} 个压缩包（覆盖 {arch_ranges or nested_archive_dirs[:3]}），转存时请设置 auto_extract=true 自动云解压，或优先寻找无压缩包链接。"
         elif archive_count > 0:
             verdict = "mixed_videos_and_archives"
-            advice = f"含 {video_count} 个直接视频与 {archive_count} 个压缩包，可转存并按需调用 extract_quark_archives 云解压。"
+            advice = f"含 {video_count} 个直接视频（{ep_ranges}）与 {archive_count} 个压缩包（{arch_ranges}），可用 episodes 参数精准选存缺失集。"
         else:
             verdict = "clean_videos"
-            advice = "链接存活且为纯净视频/剧集目录，可直接调用 transfer_quark_share 传入标准中文 title 和 year 秒存入库。"
+            advice = f"链接存活且为纯净视频/剧集目录（共 {video_count} 个视频，集号区间 {ep_ranges}），可直接调用 transfer_quark_share 传入标准中文 title 和 year 秒存入库（补缺集可传 episodes 参数精准选存）。"
 
-        return {
+        out: Dict[str, Any] = {
             "alive": True,
             "pwd_id": pwd_id,
             "share_title": share_title,
             "unwrapped_outer": unwrapped,
+            "sub_path": "/".join(traversed_sub),
             "item_count": len(items),
             "video_count": video_count,
             "archive_count": archive_count,
             "dir_count": dir_count,
+            "scanned_subdirs": scanned_dirs,
             "junk_ad_count": junk_count,
-            "nested_archive_dirs": nested_archive_dirs,
+            "episode_ranges": ep_ranges,
+            "archive_episode_ranges": arch_ranges,
+            "nested_archive_dirs": nested_archive_dirs[:15],
             "verdict": verdict,
             "advice": advice,
+            "dirs_summary": dirs_summary,
             "samples": samples,
         }
+        if target_check is not None:
+            out["target_check"] = target_check
+        return out
 
     async def manage_files(
         self,
@@ -2665,24 +2897,95 @@ class QuarkClient:
         }
 
     async def _share_detail(
-        self, client: httpx.AsyncClient, pwd_id: str, stoken: str, pdir_fid: str = "0"
+        self,
+        client: httpx.AsyncClient,
+        pwd_id: str,
+        stoken: str,
+        pdir_fid: str = "0",
+        max_pages: int = 10,
     ) -> List[Dict[str, Any]]:
-        det_resp = await client.get(
-            f"{self.BASE}/1/clouddrive/share/sharepage/detail",
-            headers=self._headers(),
-            params={
-                "pr": "ucpro",
-                "fr": "pc",
-                "pwd_id": pwd_id,
-                "stoken": stoken,
-                "pdir_fid": pdir_fid,
-                "_page": 1,
-                "_size": 100,
-            },
-        )
-        det_resp.raise_for_status()
-        det_body = det_resp.json()
-        return (det_body.get("data") or {}).get("list") or []
+        out: List[Dict[str, Any]] = []
+        for page in range(1, max(1, max_pages) + 1):
+            det_resp = await client.get(
+                f"{self.BASE}/1/clouddrive/share/sharepage/detail",
+                headers=self._headers(),
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "pdir_fid": pdir_fid,
+                    "_page": page,
+                    "_size": 100,
+                },
+            )
+            det_resp.raise_for_status()
+            det_body = det_resp.json()
+            rows = (det_body.get("data") or {}).get("list") or []
+            out.extend(rows)
+            if len(rows) < 100:
+                break
+        return out
+
+    async def _save_share_batch(
+        self,
+        client: httpx.AsyncClient,
+        pwd_id: str,
+        stoken: str,
+        source_pdir: str,
+        to_pdir_fid: str,
+        fid_list: List[str],
+        tok_list: List[str],
+    ) -> str:
+        """Save one batch (same source_pdir) of files from a Quark share and poll async task status."""
+        task_status = "submitted"
+        for i in range(0, len(fid_list), 50):
+            chunk_fids = fid_list[i : i + 50]
+            chunk_toks = tok_list[i : i + 50]
+            save_resp = await client.post(
+                f"{self.BASE}/1/clouddrive/share/sharepage/save",
+                headers=self._headers(),
+                params={
+                    "pr": "ucpro",
+                    "fr": "pc",
+                    "uc_param_str": "",
+                    "app": "clouddrive",
+                    "__dt": random.randint(1000, 5000),
+                    "__t": int(time.time() * 1000),
+                },
+                json={
+                    "fid_list": chunk_fids,
+                    "fid_token_list": chunk_toks,
+                    "to_pdir_fid": to_pdir_fid,
+                    "pwd_id": pwd_id,
+                    "stoken": stoken,
+                    "pdir_fid": source_pdir,
+                    "scene": "link",
+                },
+            )
+            save_resp.raise_for_status()
+            save_body = save_resp.json()
+            if save_body.get("code") not in (0, None) and save_body.get("status") != 200:
+                raise RuntimeError(f"夸克转存失败：{save_body.get('message') or save_body}")
+
+            task_id = (save_body.get("data") or {}).get("task_id")
+            if task_id:
+                for idx in range(10):
+                    await asyncio.sleep(1.5)
+                    t_resp = await client.get(
+                        f"{self.BASE}/1/clouddrive/task",
+                        headers=self._headers(),
+                        params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": idx},
+                    )
+                    if t_resp.status_code != 200:
+                        continue
+                    t_data = (t_resp.json().get("data") or {})
+                    if t_data.get("status") == 2:
+                        task_status = "finished"
+                        break
+                    if t_data.get("status") == 3:
+                        raise RuntimeError(f"夸克异步转存任务失败：{t_data.get('message') or t_data}")
+        return task_status
 
     async def transfer_share(
         self,
@@ -2694,6 +2997,9 @@ class QuarkClient:
         year: str = "",
         auto_extract: bool = False,
         extract_password: str = "",
+        episodes: str = "",
+        sub_path: str = "",
+        season: Optional[int] = None,
     ) -> Dict[str, Any]:
         pwd_id, code = parse_quark_share_url(share_url, passcode=passcode)
         canon_cat, local_rel = resolve_quark_category(category, media_type=media_type)
@@ -2704,6 +3010,10 @@ class QuarkClient:
         else:
             std_folder = clean_title
         quark_target_dir = f"/媒体库/{canon_cat}/{std_folder}" if std_folder else f"/媒体库/{canon_cat}"
+        if season is not None and int(season) >= 0 and std_folder:
+            quark_target_dir = f"{quark_target_dir}/Season {int(season)}"
+
+        target_ep_set = parse_episode_spec(episodes)
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             # 1. Exchange pwd_id for stoken
@@ -2730,98 +3040,166 @@ class QuarkClient:
             raw_list = await self._share_detail(client, pwd_id, stoken, pdir_fid="0")
             if not raw_list:
                 raise RuntimeError("夸克分享内无文件")
-            if std_folder and len(raw_list) == 1 and bool(raw_list[0].get("dir")) and raw_list[0].get("fid"):
-                inner = await self._share_detail(client, pwd_id, stoken, pdir_fid=str(raw_list[0]["fid"]))
-                if inner:
-                    source_pdir = str(raw_list[0]["fid"])
-                    raw_list = inner
+            for _ in range(2):
+                if std_folder and len(raw_list) == 1 and bool(raw_list[0].get("dir")) and raw_list[0].get("fid"):
+                    first_name = str(raw_list[0].get("file_name") or "")
+                    if sub_path.strip() and sub_path.strip().strip("/").split("/")[0] == first_name:
+                        break
+                    inner = await self._share_detail(client, pwd_id, stoken, pdir_fid=str(raw_list[0]["fid"]))
+                    if inner:
+                        source_pdir = str(raw_list[0]["fid"])
+                        raw_list = inner
+                        continue
+                break
 
-            fid_list: List[str] = []
-            tok_list: List[str] = []
+            if sub_path.strip():
+                source_pdir, raw_list, _ = await self._resolve_share_subpath(
+                    client, pwd_id, stoken, source_pdir, raw_list, sub_path
+                )
+
+            batches: Dict[str, Tuple[List[str], List[str]]] = {}
             saved_names: List[str] = []
             skipped_junk: List[str] = []
             skipped_archives = 0
             saved_archives = 0
-            for it in raw_list:
-                fname = str(it.get("file_name") or "")
-                is_dir = bool(it.get("dir"))
-                ext = Path(fname).suffix.lower()
-                if not is_dir and ext in ARCHIVE_EXTS:
-                    if auto_extract:
-                        if it.get("fid") and it.get("share_fid_token"):
-                            fid_list.append(str(it["fid"]))
-                            tok_list.append(str(it["share_fid_token"]))
-                            saved_names.append(fname)
-                            saved_archives += 1
-                    else:
-                        skipped_archives += 1
-                    continue
-                if not is_dir and ext in SKIP_SAVE_EXTS:
-                    continue
-                if is_non_feature_media(fname):
-                    skipped_junk.append(fname)
-                    continue
-                if it.get("fid") and it.get("share_fid_token"):
-                    fid_list.append(str(it["fid"]))
-                    tok_list.append(str(it["share_fid_token"]))
-                    saved_names.append(fname)
+            selected_eps: set[int] = set()
 
-            if not fid_list:
-                if skipped_archives > 0:
+            if target_ep_set:
+                # Selective episode mode: walk up to 3 levels and pick ONLY files matching requested episodes
+                video_candidates: List[Tuple[str, Dict[str, Any], set[int]]] = []
+                archive_candidates: List[Tuple[str, Dict[str, Any], set[int]]] = []
+                walked_dirs = 0
+
+                async def _collect_ep_items(cur_pdir: str, cur_items: List[Dict[str, Any]], depth: int) -> None:
+                    nonlocal walked_dirs, skipped_archives
+                    subdirs: List[str] = []
+                    for it in cur_items:
+                        fname = str(it.get("file_name") or "")
+                        is_dir = bool(it.get("dir"))
+                        if is_dir:
+                            if it.get("fid"):
+                                subdirs.append(str(it["fid"]))
+                            continue
+                        if is_non_feature_media(fname):
+                            skipped_junk.append(fname)
+                            continue
+                        ext = Path(fname).suffix.lower()
+                        if not (it.get("fid") and it.get("share_fid_token")):
+                            continue
+                        if ext in VIDEO_EXTS:
+                            eps_hit = extract_episode_numbers_from_filename(fname, allow_range=False) & target_ep_set
+                            if eps_hit:
+                                video_candidates.append((cur_pdir, it, eps_hit))
+                        elif ext in ARCHIVE_EXTS:
+                            eps_hit = extract_episode_numbers_from_filename(fname, allow_range=True) & target_ep_set
+                            if eps_hit:
+                                if auto_extract:
+                                    archive_candidates.append((cur_pdir, it, eps_hit))
+                                else:
+                                    skipped_archives += 1
+                    if depth >= 3:
+                        return
+                    for sfid in subdirs:
+                        if walked_dirs >= 30:
+                            break
+                        walked_dirs += 1
+                        try:
+                            sub_items = await self._share_detail(client, pwd_id, stoken, pdir_fid=sfid)
+                            await _collect_ep_items(sfid, sub_items, depth + 1)
+                        except Exception:
+                            pass
+
+                await _collect_ep_items(source_pdir, raw_list, 0)
+
+                # Prefer larger / 4K video files first when deduplicating same episode
+                def _vid_priority(entry: Tuple[str, Dict[str, Any], set[int]]) -> Tuple[int, int]:
+                    it = entry[1]
+                    up = str(it.get("file_name") or "").upper()
+                    is_4k = 1 if ("4K" in up or "2160P" in up) else 0
+                    return (is_4k, int(it.get("size") or 0))
+
+                video_candidates.sort(key=_vid_priority, reverse=True)
+                covered_eps: set[int] = set()
+                for p_fid, it, eps_hit in video_candidates:
+                    new_eps = eps_hit - covered_eps
+                    if not new_eps:
+                        continue
+                    covered_eps.update(new_eps)
+                    selected_eps.update(new_eps)
+                    fids, toks = batches.setdefault(p_fid, ([], []))
+                    fids.append(str(it["fid"]))
+                    toks.append(str(it["share_fid_token"]))
+                    saved_names.append(str(it.get("file_name") or ""))
+
+                # Fallback to matching archives only for episodes still uncovered when auto_extract=True
+                remaining_eps = target_ep_set - covered_eps
+                if remaining_eps and auto_extract and archive_candidates:
+                    for p_fid, it, eps_hit in archive_candidates:
+                        new_eps = eps_hit & remaining_eps
+                        if not new_eps:
+                            continue
+                        remaining_eps -= new_eps
+                        selected_eps.update(new_eps)
+                        fids, toks = batches.setdefault(p_fid, ([], []))
+                        fids.append(str(it["fid"]))
+                        toks.append(str(it["share_fid_token"]))
+                        saved_names.append(str(it.get("file_name") or ""))
+                        saved_archives += 1
+
+                if not batches:
+                    if skipped_archives > 0:
+                        raise RuntimeError(
+                            f"该夸克分享中目标集 {format_episode_ranges(target_ep_set)} 仅存在于压缩包内（共 {skipped_archives} 个），"
+                            "请传 auto_extract=true 再调用，或换纯净视频源。"
+                        )
                     raise RuntimeError(
-                        f"该夸克分享内仅有压缩包（共 {skipped_archives} 个 .zip/.rar/.7z），未发现直接可播视频。"
-                        "如需自动云解压，请传 auto_extract=true（有密码同时传 extract_password）再调用 transfer_quark_share，或换其他无压缩包链接。"
+                        f"该夸克分享中未找到目标集 {format_episode_ranges(target_ep_set)} 的对应视频文件，请先用 inspect_quark_share(target_episodes=...) 核实集号。"
                     )
-                raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有预告片或垃圾文件）")
+            else:
+                fid_list: List[str] = []
+                tok_list: List[str] = []
+                for it in raw_list:
+                    fname = str(it.get("file_name") or "")
+                    is_dir = bool(it.get("dir"))
+                    ext = Path(fname).suffix.lower()
+                    if not is_dir and ext in ARCHIVE_EXTS:
+                        if auto_extract:
+                            if it.get("fid") and it.get("share_fid_token"):
+                                fid_list.append(str(it["fid"]))
+                                tok_list.append(str(it["share_fid_token"]))
+                                saved_names.append(fname)
+                                saved_archives += 1
+                        else:
+                            skipped_archives += 1
+                        continue
+                    if not is_dir and ext in SKIP_SAVE_EXTS:
+                        continue
+                    if is_non_feature_media(fname):
+                        skipped_junk.append(fname)
+                        continue
+                    if it.get("fid") and it.get("share_fid_token"):
+                        fid_list.append(str(it["fid"]))
+                        tok_list.append(str(it["share_fid_token"]))
+                        saved_names.append(fname)
 
-            # 3. Ensure target folder /媒体库/<canon_cat>[/<std_folder>]
+                if not fid_list:
+                    if skipped_archives > 0:
+                        raise RuntimeError(
+                            f"该夸克分享内仅有压缩包（共 {skipped_archives} 个 .zip/.rar/.7z），未发现直接可播视频。"
+                            "如需自动云解压，请传 auto_extract=true（有密码同时传 extract_password）再调用 transfer_quark_share，或换其他无压缩包链接。"
+                        )
+                    raise RuntimeError("夸克分享里没有可播放的正片视频或目录（仅有预告片或垃圾文件）")
+                batches[source_pdir] = (fid_list, tok_list)
+
+            # 3. Ensure target folder /媒体库/<canon_cat>[/<std_folder>[/Season N]]
             to_pdir_fid = await self.ensure_dir(client, quark_target_dir)
 
-            # 4. Save shared files
-            save_resp = await client.post(
-                f"{self.BASE}/1/clouddrive/share/sharepage/save",
-                headers=self._headers(),
-                params={
-                    "pr": "ucpro",
-                    "fr": "pc",
-                    "uc_param_str": "",
-                    "app": "clouddrive",
-                    "__dt": random.randint(1000, 5000),
-                    "__t": int(time.time() * 1000),
-                },
-                json={
-                    "fid_list": fid_list,
-                    "fid_token_list": tok_list,
-                    "to_pdir_fid": to_pdir_fid,
-                    "pwd_id": pwd_id,
-                    "stoken": stoken,
-                    "pdir_fid": source_pdir,
-                    "scene": "link",
-                },
-            )
-            save_resp.raise_for_status()
-            save_body = save_resp.json()
-            if save_body.get("code") not in (0, None) and save_body.get("status") != 200:
-                raise RuntimeError(f"夸克转存失败：{save_body.get('message') or save_body}")
-
-            task_id = (save_body.get("data") or {}).get("task_id")
+            # 4. Save shared files (per source_pdir batch)
             task_status = "submitted"
-            if task_id:
-                for idx in range(10):
-                    await asyncio.sleep(1.5)
-                    t_resp = await client.get(
-                        f"{self.BASE}/1/clouddrive/task",
-                        headers=self._headers(),
-                        params={"pr": "ucpro", "fr": "pc", "task_id": task_id, "retry_index": idx},
-                    )
-                    if t_resp.status_code != 200:
-                        continue
-                    t_data = (t_resp.json().get("data") or {})
-                    if t_data.get("status") == 2:
-                        task_status = "finished"
-                        break
-                    if t_data.get("status") == 3:
-                        raise RuntimeError(f"夸克异步转存任务失败：{t_data.get('message') or t_data}")
+            for p_fid, (fids, toks) in batches.items():
+                task_status = await self._save_share_batch(
+                    client, pwd_id, stoken, p_fid, to_pdir_fid, fids, toks
+                )
 
         extract_res = None
         if auto_extract:
@@ -2832,17 +3210,23 @@ class QuarkClient:
             except Exception as exc:
                 extract_res = {"error": str(exc)}
 
-        return {
+        out_res: Dict[str, Any] = {
             "saved": True,
             "task_status": task_status,
             "quark_dir": quark_target_dir,
             "local_strm_dir": str(STRM_MEDIA_ROOT / local_rel),
+            "saved_count": len(saved_names),
             "items": saved_names,
             "skipped_junk": skipped_junk,
             "skipped_archives": skipped_archives,
             "saved_archives": saved_archives,
             "cloud_extract": extract_res,
         }
+        if target_ep_set:
+            out_res["requested_episodes"] = format_episode_ranges(target_ep_set)
+            out_res["selected_episodes"] = format_episode_ranges(selected_eps)
+            out_res["missing_episodes"] = format_episode_ranges(target_ep_set - selected_eps)
+        return out_res
 
 
 class OpenListClient:
@@ -4989,7 +5373,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "transfer_quark_share",
-        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）秒转存到夸克 SVIP 对应分类标准目录（/媒体库/<分类>/<片名 (年份)>），自动剥离火星文/防和谐外层目录并规范 Season 1~N / Season 0 结构生成 .strm 入库 Emby。若链接内是压缩包且用户希望云解压，可设 auto_extract=true 自动调用夸克 SVIP 云端解压再刷入 Emby。调用时务必传入标准中文 title 和 year。",
+        "description": "将选中的夸克网盘分享链接（pan.quark.cn/s/...）秒转存到夸克 SVIP 对应分类标准目录（/媒体库/<分类>/<片名 (年份)>），自动剥离火星文外层目录并生成 .strm 入库 Emby。支持按 episodes（如 \"146-161\"、\"201-209,211-219\"）与 sub_path / season 从大合集里**精准只转存缺失集**，不重复拉整包；若内含压缩包可设 auto_extract=true 自动云解压。调用时务必传入标准中文 title 和 year。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4999,9 +5383,12 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "目标分类名，支持：华语电影、外语电影、动画电影、国产剧、欧美剧、亚洲剧、国漫、日番、其他动画、纪录片、综艺、儿童",
                     "default": "华语电影",
                 },
-                "title": {"type": "string", "description": "强烈建议填标准片名（如：斗破苍穹、完美世界、星际穿越），用于创建规范目录避免火星文导致刮削失败", "default": ""},
-                "year": {"type": "string", "description": "可选：4 位首播/上映年份（如 2017、2021）", "default": ""},
+                "title": {"type": "string", "description": "强烈建议填标准片名（如：斗破苍穹、遮天、完美世界），用于创建规范目录避免刮削失败", "default": ""},
+                "year": {"type": "string", "description": "可选：4 位首播/上映年份（如 2017、2023）", "default": ""},
                 "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
+                "episodes": {"type": "string", "description": "可选：精准只转存指定集号范围（如 \"146-161\" 或 \"201-209,211-219\"），自动跨子目录挑出对应视频转存，避免重复拉整包", "default": ""},
+                "sub_path": {"type": "string", "description": "可选：只进入分享内的指定子目录转存（如 \"101-200\" 或 \"4K\"）", "default": ""},
+                "season": {"type": "integer", "description": "可选：补缺集时指定存入 Season N 子目录（如 1、5）"},
                 "auto_extract": {"type": "boolean", "description": "可选：遇到压缩包(.zip/.rar/.7z)时是否转存后自动调用夸克SVIP云解压，默认 false", "default": False},
                 "extract_password": {"type": "string", "description": "可选：压缩包解压密码（如有）", "default": ""},
             },
@@ -5136,12 +5523,14 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "inspect_quark_share",
-        "description": "【转存夸克前必先验货】检查夸克网盘分享链接是否存活、实际包含多少个视频/目录/压缩包（自动穿透检查最多 3 个子目录内是否藏有 .zip/.rar 压缩包或广告文件），并给出是否适合转存或需要 auto_extract=true 的明确建议。",
+        "description": "【转存夸克前必先验货】检查夸克网盘分享链接是否存活、全量翻页扫描多层子目录并自动汇总实际覆盖的集号区间（如 1-194 / 183-194，不再受限于前 15 条样本截断），支持传入 sub_path 钻进指定子目录，以及传入 target_episodes（如 \"146-161\"）直接核对缺集命中情况并给出精准选存建议。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "share_url": {"type": "string", "description": "夸克分享链接（如 https://pan.quark.cn/s/xxxx）"},
                 "passcode": {"type": "string", "description": "可选：提取码（如有）", "default": ""},
+                "sub_path": {"type": "string", "description": "可选：钻进分享内的指定子目录细查（如 \"101-200\"）", "default": ""},
+                "target_episodes": {"type": "string", "description": "可选：指定要核对的缺失集号范围（如 \"146-161\" 或 \"201-209,211-219\"），直接返回命中与缺失明细", "default": ""},
             },
             "required": ["share_url"],
         },
@@ -5308,6 +5697,10 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         year = str(args.get("year") or "").strip()
         auto_extract = bool(args.get("auto_extract", False))
         extract_password = str(args.get("extract_password") or "").strip()
+        episodes = str(args.get("episodes") or "").strip()
+        sub_path = str(args.get("sub_path") or "").strip()
+        raw_season = args.get("season")
+        season_val = int(raw_season) if raw_season is not None and str(raw_season).strip() != "" else None
         if not share_url:
             raise ValueError("share_url 不能为空")
         save_res = await quark_client.transfer_share(
@@ -5318,6 +5711,9 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             year=year,
             auto_extract=auto_extract,
             extract_password=extract_password,
+            episodes=episodes,
+            sub_path=sub_path,
+            season=season_val,
         )
         # Trigger immediate OpenList STRM sync for that category so Emby picks it up in ~10s
         canon_cat, _ = resolve_quark_category(category)
@@ -5466,9 +5862,16 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
     if name == "inspect_quark_share":
         share_url = str(args.get("share_url") or "").strip()
         passcode = str(args.get("passcode") or "").strip()
+        sub_path = str(args.get("sub_path") or "").strip()
+        target_episodes = str(args.get("target_episodes") or "").strip()
         if not share_url:
             raise ValueError("share_url 不能为空")
-        return await quark_client.inspect_share(share_url, passcode=passcode)
+        return await quark_client.inspect_share(
+            share_url,
+            passcode=passcode,
+            sub_path=sub_path,
+            target_episodes=target_episodes,
+        )
 
     if name == "manage_quark_files":
         action = str(args.get("action") or "list").strip()

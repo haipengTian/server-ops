@@ -580,6 +580,127 @@ def test_115_browse_organize_and_episode_normalizer():
     assert calls[0][1]["tmdbid"] == 223911 and calls[0][1]["preview"] is True
 
 
+def test_quark_episode_inspect_and_selective_transfer():
+    import asyncio
+
+    # 1. Episode spec & range helpers
+    assert mod.parse_episode_spec("146-161") == set(range(146, 162))
+    assert mod.parse_episode_spec("201-203, 210, 第215集") == {201, 202, 203, 210, 215}
+    assert mod.format_episode_ranges([1, 2, 3, 146, 147, 148, 162]) == ["1-3", "146-148", "162"]
+
+    # 2. Episode extraction from videos & archive packs
+    assert mod.extract_episode_numbers_from_filename("遮天 - S01E146 - 4K.mp4") == {146}
+    assert mod.extract_episode_numbers_from_filename("148 4K.mp4") == {148}
+    assert mod.extract_episode_numbers_from_filename("LS S02 4K 05.mp4") == {5}
+    assert mod.extract_episode_numbers_from_filename("第159集 2160p.mkv") == {159}
+    assert mod.extract_episode_numbers_from_filename("201-211.zip") == set(range(201, 212))
+    assert mod.extract_episode_numbers_from_filename("2023-2026合集.mp4", allow_range=True) == set()
+
+    # 3. Tool schema exposes new selective parameters
+    tools_by_name = {t["name"]: t for t in mod.TOOLS}
+    inspect_props = tools_by_name["inspect_quark_share"]["inputSchema"]["properties"]
+    transfer_props = tools_by_name["transfer_quark_share"]["inputSchema"]["properties"]
+    assert "sub_path" in inspect_props and "target_episodes" in inspect_props
+    assert "episodes" in transfer_props and "sub_path" in transfer_props and "season" in transfer_props
+
+    # 4. End-to-end mocked inspect_share + selective transfer_share across subdirs
+    class _FakeResp:
+        def __init__(self, payload, status_code=200):
+            self._payload = payload
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, **kwargs):
+            if "/share/sharepage/token" in url:
+                return _FakeResp({"code": 0, "data": {"stoken": "tok123", "title": "遮天4K全集"}})
+            return _FakeResp({"code": 0, "data": {}})
+
+    qc = mod.QuarkClient()
+    share_tree = {
+        "0": [{"fid": "root_dir", "dir": True, "file_name": "遮天4K"}],
+        "root_dir": [
+            {"fid": "d1", "dir": True, "file_name": "001-150"},
+            {"fid": "d2", "dir": True, "file_name": "151-194"},
+        ],
+        "d1": [
+            {"fid": f"f{n}", "dir": False, "file_name": f"{n} 4K.mp4", "size": 1200_000_000, "share_fid_token": f"t{n}"}
+            for n in (144, 145, 146, 147, 148, 149, 150)
+        ],
+        "d2": [
+            {"fid": f"f{n}", "dir": False, "file_name": f"第{n}集 4K.mp4", "size": 1200_000_000, "share_fid_token": f"t{n}"}
+            for n in (151, 152, 160, 161, 162)
+        ],
+    }
+
+    async def fake_share_detail(client, pwd_id, stoken, pdir_fid="0", max_pages=10):
+        return list(share_tree.get(pdir_fid, []))
+
+    saved_calls = []
+    ensured_dirs = []
+
+    async def fake_ensure_dir(client, full_path):
+        ensured_dirs.append(full_path)
+        return "target_fid_s1"
+
+    async def fake_save_batch(client, pwd_id, stoken, source_pdir, to_pdir_fid, fid_list, tok_list):
+        saved_calls.append((source_pdir, to_pdir_fid, list(fid_list)))
+        return "finished"
+
+    orig_async_client = mod.httpx.AsyncClient
+    orig_headers = qc._headers
+    try:
+        mod.httpx.AsyncClient = _FakeAsyncClient
+        qc._headers = lambda: {}
+        qc._share_detail = fake_share_detail
+        qc.ensure_dir = fake_ensure_dir
+        qc._save_share_batch = fake_save_batch
+
+        insp = asyncio.run(qc.inspect_share("https://pan.quark.cn/s/abcdef123456", target_episodes="146-152,160-161"))
+        assert insp["alive"] is True
+        assert insp["episode_ranges"] == ["144-152", "160-162"]
+        assert insp["target_check"]["fully_covered"] is True
+        assert insp["target_check"]["matched_video_count"] == 9
+        assert insp["verdict"] == "target_episodes_ready"
+
+        tr = asyncio.run(
+            qc.transfer_share(
+                "https://pan.quark.cn/s/abcdef123456",
+                category="国漫",
+                title="遮天",
+                year="2023",
+                episodes="146-152,160-161",
+                season=1,
+            )
+        )
+        assert tr["saved"] is True
+        assert tr["quark_dir"] == "/媒体库/国漫/遮天 (2023)/Season 1"
+        assert tr["saved_count"] == 9
+        assert tr["selected_episodes"] == ["146-152", "160-161"]
+        assert tr["missing_episodes"] == []
+        assert ensured_dirs == ["/媒体库/国漫/遮天 (2023)/Season 1"]
+        # Verified 2 batches across d1 and d2, excluding 144, 145, 162
+        all_saved_fids = {fid for _, _, fids in saved_calls for fid in fids}
+        assert all_saved_fids == {"f146", "f147", "f148", "f149", "f150", "f151", "f152", "f160", "f161"}
+    finally:
+        mod.httpx.AsyncClient = orig_async_client
+        qc._headers = orig_headers
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -596,4 +717,5 @@ if __name__ == "__main__":
     test_quark_inspect_and_manage_helpers()
     test_seedhub_search_and_detail_parsers()
     test_115_browse_organize_and_episode_normalizer()
+    test_quark_episode_inspect_and_selective_transfer()
     print("ALL_MCP_TESTS_OK")
