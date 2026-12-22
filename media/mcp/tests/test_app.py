@@ -701,6 +701,111 @@ def test_quark_episode_inspect_and_selective_transfer():
         qc._headers = orig_headers
 
 
+def test_pansou_subscription_fallback():
+    import asyncio
+    import tempfile
+
+    # 1. Strict filtering rejects warnings, low scores, wrong titles, and stray single-ep share links
+    grouped = {
+        "115": [
+            {"url": "https://115cdn.com/s/warn1?password=1111", "title": "云初令 2026 4K 压缩包", "score": 60, "warning": "含压缩包"},
+            {"url": "https://115cdn.com/s/low1?password=2222", "title": "云初令 2026 1080P", "score": 10},
+            {"url": "https://115cdn.com/s/ep1?password=3333", "title": "云初令 第01集 4K", "score": 65},
+            {"url": "https://115cdn.com/s/good1?password=4444", "title": "云初令 2026 4K 全集 高码", "score": 70},
+        ],
+        "magnet": [
+            {"url": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title": "云初令.2026.S01.2160p.WEB-DL", "score": 55},
+        ],
+        "quark": [
+            {"url": "https://pan.quark.cn/s/badzip111111", "title": "云初令 2026 4K 全集", "score": 65},
+            {"url": "https://pan.quark.cn/s/clean222222", "title": "云初令 2026 4K 全集", "score": 60},
+        ],
+    }
+    cands = mod.filter_pansou_subscription_candidates(
+        grouped, sub_name="云初令", sub_year="2026", media_type="电视剧", season=1
+    )
+    urls = [c["url"] for c in cands]
+    assert "https://115cdn.com/s/good1?password=4444" in urls
+    assert "https://115cdn.com/s/warn1?password=1111" not in urls
+    assert "https://115cdn.com/s/low1?password=2222" not in urls
+    assert "https://115cdn.com/s/ep1?password=3333" not in urls
+    assert "https://pan.quark.cn/s/clean222222" in urls
+
+    # 2. End-to-end poll_mp_subscriptions_once: pure sources empty -> PanSou Quark fallback inspects and skips archive share
+    with tempfile.TemporaryDirectory() as td:
+        orig_state_file = mod.MP_SUB_STATE_FILE
+        orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_ps_u, orig_ps_p = mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD
+        orig_jy_u, orig_jy_p = mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD
+        orig_read_qk = mod._read_quark_cookie
+        orig_list_subs = mod.mp_client.list_subscribes
+        orig_ps_search = mod.pansou_client.search_types
+        orig_insp = mod.quark_client.inspect_share
+        orig_tr = mod.quark_client.transfer_share
+        orig_sync = mod.openlist_client.sync_quark_strm
+
+        inspected = []
+        transferred = []
+        try:
+            mod.MP_SUB_STATE_FILE = Path(td) / "mp_sub_state.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = "pu", "pp"
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = "", ""
+            mod._read_quark_cookie = lambda: "fake_cookie=1"
+
+            async def fake_subs():
+                return [{"id": 99, "name": "无名之辈：意义非凡", "year": "2026", "type": "电影", "state": "R"}]
+
+            async def fake_ps_search(keyword, cloud_types=None, **kwargs):
+                return {
+                    "115": [],
+                    "magnet": [],
+                    "quark": [
+                        {"url": "https://pan.quark.cn/s/ziponly11111", "title": "无名之辈：意义非凡 2026 4K", "score": 70},
+                        {"url": "https://pan.quark.cn/s/cleanvid2222", "title": "无名之辈：意义非凡 2026 4K WEB-DL", "score": 65},
+                    ],
+                }
+
+            async def fake_insp(url, **kwargs):
+                inspected.append(url)
+                if "ziponly" in url:
+                    return {"alive": True, "verdict": "archives_only"}
+                return {"alive": True, "verdict": "clean_videos"}
+
+            async def fake_tr(url, **kwargs):
+                transferred.append((url, kwargs))
+                return {"saved": True, "quark_dir": "/媒体库/华语电影/无名之辈：意义非凡 (2026)"}
+
+            async def fake_sync(only_category=""):
+                return {"synced": True}
+
+            mod.mp_client.list_subscribes = fake_subs
+            mod.pansou_client.search_types = fake_ps_search
+            mod.quark_client.inspect_share = fake_insp
+            mod.quark_client.transfer_share = fake_tr
+            mod.openlist_client.sync_quark_strm = fake_sync
+
+            res = asyncio.run(mod.poll_mp_subscriptions_once(target_sub_id=99, dry_run=False))
+            assert res["fulfilled"] == 1
+            assert res["details"][0]["status"] == "transfer_quark_movie"
+            assert inspected == [
+                "https://pan.quark.cn/s/ziponly11111",
+                "https://pan.quark.cn/s/cleanvid2222",
+            ]
+            assert len(transferred) == 1 and "cleanvid2222" in transferred[0][0]
+        finally:
+            mod.MP_SUB_STATE_FILE = orig_state_file
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = orig_ps_u, orig_ps_p
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = orig_jy_u, orig_jy_p
+            mod._read_quark_cookie = orig_read_qk
+            mod.mp_client.list_subscribes = orig_list_subs
+            mod.pansou_client.search_types = orig_ps_search
+            mod.quark_client.inspect_share = orig_insp
+            mod.quark_client.transfer_share = orig_tr
+            mod.openlist_client.sync_quark_strm = orig_sync
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -718,4 +823,5 @@ if __name__ == "__main__":
     test_seedhub_search_and_detail_parsers()
     test_115_browse_organize_and_episode_normalizer()
     test_quark_episode_inspect_and_selective_transfer()
+    test_pansou_subscription_fallback()
     print("ALL_MCP_TESTS_OK")

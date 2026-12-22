@@ -36,7 +36,7 @@ ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -80,6 +80,7 @@ MIKAN_BASE_URLS = [
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
 MP_SUB_POLL_MINUTES = max(10, int(os.environ.get("MP_SUB_POLL_MINUTES", "60")))
 MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "5")))
+MP_SUB_PANSOU_FALLBACK = os.environ.get("MP_SUB_PANSOU_FALLBACK", "true").strip().lower() not in ("0", "false", "no")
 ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
 SUBTITLE_POLL_MINUTES = max(5, int(os.environ.get("SUBTITLE_POLL_MINUTES", "20")))
 SUBTITLE_MAX_PER_CYCLE = max(1, int(os.environ.get("SUBTITLE_MAX_PER_CYCLE", "40")))
@@ -4614,12 +4615,61 @@ async def poll_mikan_once(target_sub_id: Optional[str] = None) -> Dict[str, Any]
         return {"checked": len(summary), "submitted": total_submitted, "details": summary}
 
 
+def filter_pansou_subscription_candidates(
+    grouped: Dict[str, List[Dict[str, Any]]],
+    sub_name: str,
+    sub_year: str = "",
+    media_type: str = "电影",
+    season: Optional[int] = None,
+    tried_set: Optional[set[str]] = None,
+    min_score: int = 20,
+) -> List[Dict[str, Any]]:
+    """Strictly filter PanSou results for unattended MoviePilot subscription fallback."""
+    tried = tried_set or set()
+    out: List[Dict[str, Any]] = []
+    type_map = [("115", "pansou_115"), ("magnet", "pansou_magnet"), ("quark", "pansou_quark")]
+    for raw_type, cand_type in type_map:
+        for row in grouped.get(raw_type) or []:
+            if not isinstance(row, dict):
+                continue
+            url = str(row.get("url") or "").strip()
+            title = str(row.get("title") or row.get("note") or "").strip()
+            if not url or not title:
+                continue
+            if row.get("warning"):
+                continue
+            score = int(row.get("score") or 0)
+            if score < min_score:
+                continue
+            key = _item_key(raw_type, url)
+            if key in tried:
+                continue
+            cand = {
+                "cloud_type": cand_type,
+                "raw_cloud_type": raw_type,
+                "title": title,
+                "url": url,
+                "score": score,
+            }
+            if not matches_subscription_candidate(
+                cand, sub_name=sub_name, sub_year=sub_year, media_type=media_type, season=season, require_hd=True
+            ):
+                continue
+            # For TV shares (115/quark), only treat whole-series/season folders (not stray single-ep shares) as packs
+            if media_type == "电视剧" and raw_type in ("115", "quark"):
+                if extract_episode_number(title, check_pack=False) is not None and not is_season_pack(title):
+                    continue
+                cand["is_share_pack"] = True
+            out.append(cand)
+    return out
+
+
 async def poll_mp_subscriptions_once(
     target_sub_id: Optional[int] = None,
     dry_run: bool = False,
     max_actions: int = MP_SUB_MAX_PER_CYCLE,
 ) -> Dict[str, Any]:
-    """Pure-source auto-fulfillment for MoviePilot subscriptions (no PanSou): Jyhui + Mikanani + DMHY/Nyaa -> 115 offline."""
+    """Auto-fulfillment for MoviePilot subscriptions: Jyhui + Mikanani + DMHY/Nyaa first, strict PanSou (115/magnet/inspected Quark) fallback."""
     async with mp_sub_poll_lock:
         if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
             return {"checked": 0, "fulfilled": 0, "skipped": "缺少 MoviePilot 凭据（MP_API_TOKEN/MP_USERNAME/MP_PASSWORD）", "details": []}
@@ -4627,6 +4677,8 @@ async def poll_mp_subscriptions_once(
         state: Dict[str, Any] = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None, "last_summary": []})
         sub_records: Dict[str, Any] = state.setdefault("subs", {})
         jyhui_enabled = bool(JYHUI_USERNAME and JYHUI_PASSWORD)
+        pansou_enabled = bool(MP_SUB_PANSOU_FALLBACK and PANSOU_USERNAME and PANSOU_PASSWORD)
+        quark_enabled = bool(_read_quark_cookie())
 
         mp_subs = await mp_client.list_subscribes()
         details: List[Dict[str, Any]] = []
@@ -4685,7 +4737,7 @@ async def poll_mp_subscriptions_once(
                 details.append({"id": sub_id, "name": name, "status": "deferred_rate_limit"})
                 continue
 
-            # Pure sources only (no PanSou): Jyhui (movies/TV) + Mikanani & DMHY/Nyaa (anime/TV) -> 115 offline
+            # Tier 1: Pure sources (Jyhui + Mikanani + DMHY/Nyaa)
             candidates: List[Dict[str, Any]] = []
 
             if jyhui_enabled:
@@ -4744,16 +4796,56 @@ async def poll_mp_subscriptions_once(
                 except Exception as exc:
                     logger.debug("Public BT sub search skipped for %s: %s", name, exc)
 
+            # Tier 2: Strict PanSou fallback when pure sources found no match
+            if not candidates and pansou_enabled:
+                try:
+                    ps_types = ["115", "magnet", "quark"] if quark_enabled else ["115", "magnet"]
+                    ps_grouped = await pansou_client.search_types(
+                        name,
+                        cloud_types=ps_types,
+                        limit_per_type=6,
+                        year=year,
+                        exclude_archives=True,
+                    )
+                    candidates.extend(
+                        filter_pansou_subscription_candidates(
+                            ps_grouped,
+                            sub_name=name,
+                            sub_year=year,
+                            media_type=mtype,
+                            season=season,
+                            tried_set=tried_set,
+                        )
+                    )
+                except Exception as exc:
+                    logger.debug("PanSou fallback search skipped for %s: %s", name, exc)
+
             if len(candidates) > 1:
                 tier_order = (
-                    {"jyhui": 0, "dmhy": 1, "nyaa": 1, "mikan": 2}
+                    {
+                        "jyhui": 0,
+                        "dmhy": 1,
+                        "nyaa": 1,
+                        "mikan": 2,
+                        "pansou_115": 3,
+                        "pansou_magnet": 4,
+                        "pansou_quark": 5,
+                    }
                     if not is_anime
-                    else {"mikan": 0, "dmhy": 0, "nyaa": 1, "jyhui": 2}
+                    else {
+                        "mikan": 0,
+                        "dmhy": 0,
+                        "nyaa": 1,
+                        "jyhui": 2,
+                        "pansou_115": 3,
+                        "pansou_magnet": 4,
+                        "pansou_quark": 5,
+                    }
                 )
                 candidates.sort(
                     key=lambda c: (
-                        0 if (mtype == "电视剧" and is_season_pack(c["title"])) else 1,
-                        tier_order.get(c["cloud_type"], 3),
+                        0 if (mtype == "电视剧" and (is_season_pack(c["title"]) or c.get("is_share_pack"))) else 1,
+                        tier_order.get(c["cloud_type"], 6),
                         -int(c.get("score") or 0),
                     )
                 )
@@ -4763,9 +4855,13 @@ async def poll_mp_subscriptions_once(
                 continue
 
             if mtype == "电视剧":
+                share_packs = [c for c in candidates if c.get("is_share_pack")]
+                magnet_cands = [c for c in candidates if not c.get("is_share_pack")]
                 tv_mode, selected, chosen_group = select_tv_candidates(
-                    candidates, known_episodes=known_eps, preferred_group=pref_group, max_batch=24
+                    magnet_cands, known_episodes=known_eps, preferred_group=pref_group, max_batch=24
                 )
+                if not selected and share_packs:
+                    tv_mode, selected, chosen_group = "pack", share_packs[:3], ""
                 if not selected:
                     details.append({"id": sub_id, "name": name, "status": "no_new_episodes_yet"})
                     continue
@@ -4836,27 +4932,86 @@ async def poll_mp_subscriptions_once(
             else:
                 for cand in selected[:3]:
                     ctype = cand["cloud_type"]
-                    key = _item_key("magnet", cand["url"])
+                    raw_ctype = str(cand.get("raw_cloud_type") or "magnet")
+                    key = _item_key(raw_ctype, cand["url"])
                     tried_set.add(key)
                     try:
-                        res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
-                        if res.get("code", -1) == 0:
-                            rec["fulfilled_at"] = now_ts
-                            rec["fulfill_mode"] = tv_mode
-                            rec["last_title"] = cand["title"]
-                            rec["last_type"] = ctype
-                            fulfilled_count += 1
-                            action_done = True
-                            details.append(
-                                {
-                                    "id": sub_id,
-                                    "name": name,
-                                    "status": f"offline_{tv_mode}_{ctype}",
-                                    "title": cand["title"],
-                                }
+                        if ctype == "pansou_115":
+                            res = await mp_client.transfer_115_share(cand["url"], pan_path=DEFAULT_SAVE_PATH)
+                            ok = bool(res.get("success")) or res.get("code") == 0
+                            if ok:
+                                rec["fulfilled_at"] = now_ts
+                                rec["fulfill_mode"] = tv_mode
+                                rec["last_title"] = cand["title"]
+                                rec["last_type"] = ctype
+                                fulfilled_count += 1
+                                action_done = True
+                                details.append(
+                                    {
+                                        "id": sub_id,
+                                        "name": name,
+                                        "status": f"transfer_115_{tv_mode}",
+                                        "title": cand["title"],
+                                    }
+                                )
+                                break
+                            last_err = str(res.get("message") or res.get("msg") or res)
+                        elif ctype == "pansou_quark":
+                            insp = await quark_client.inspect_share(cand["url"])
+                            if not insp.get("alive") or insp.get("verdict") != "clean_videos":
+                                last_err = f"夸克验货未通过({insp.get('verdict') or insp.get('reason')})"
+                                continue
+                            cat = infer_category_from_mp_sub(sub)
+                            qres = await quark_client.transfer_share(
+                                cand["url"],
+                                category=cat,
+                                media_type=mtype,
+                                title=name,
+                                year=year,
                             )
-                            break
-                        last_err = str(res.get("msg") or res)
+                            if qres.get("saved"):
+                                canon_cat, _ = resolve_quark_category(cat, media_type=mtype)
+                                try:
+                                    async with quark_sync_lock:
+                                        await openlist_client.sync_quark_strm(only_category=canon_cat)
+                                except Exception:
+                                    pass
+                                rec["fulfilled_at"] = now_ts
+                                rec["fulfill_mode"] = tv_mode
+                                rec["last_title"] = cand["title"]
+                                rec["last_type"] = ctype
+                                fulfilled_count += 1
+                                action_done = True
+                                details.append(
+                                    {
+                                        "id": sub_id,
+                                        "name": name,
+                                        "status": f"transfer_quark_{tv_mode}",
+                                        "title": cand["title"],
+                                        "quark_dir": qres.get("quark_dir"),
+                                    }
+                                )
+                                break
+                            last_err = str(qres)
+                        else:
+                            res = await mp_client.add_offline_tasks([cand["url"]], save_path=DEFAULT_SAVE_PATH)
+                            if res.get("code", -1) == 0:
+                                rec["fulfilled_at"] = now_ts
+                                rec["fulfill_mode"] = tv_mode
+                                rec["last_title"] = cand["title"]
+                                rec["last_type"] = ctype
+                                fulfilled_count += 1
+                                action_done = True
+                                details.append(
+                                    {
+                                        "id": sub_id,
+                                        "name": name,
+                                        "status": f"offline_{tv_mode}_{ctype}",
+                                        "title": cand["title"],
+                                    }
+                                )
+                                break
+                            last_err = str(res.get("msg") or res)
                     except Exception as exc:
                         last_err = str(exc)
 
@@ -5482,7 +5637,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mp_subscriptions",
-        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台只从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa，不再走 PanSou 泛搜）自动拉取单文件高清磁力（自动避开 BDMV/ISO 蓝光原盘）到 115 离线入库 Emby；剧集/动漫优先抓整季合集，无合集则自动锁定同一字幕组一次性批量补齐 E01~最新集并在周更时增量追新。",
+        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台优先从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa）自动拉取单文件高清磁力（避开 BDMV/ISO 原盘）到 115 离线入库；纯净源无命中时自动启用 PanSou 严格校验兜底（剔除压缩包/预告/低分杂项，优先 115 分享/磁力，夸克分享必须先验活确认纯视频再转存并同步 STRM）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -5828,6 +5983,7 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
                 "active_mp_subscribes": len(mp_subs),
                 "poll_interval_minutes": MP_SUB_POLL_MINUTES,
                 "max_per_cycle": MP_SUB_MAX_PER_CYCLE,
+                "pansou_fallback_enabled": bool(MP_SUB_PANSOU_FALLBACK and PANSOU_USERNAME and PANSOU_PASSWORD),
                 "quark_fallback_enabled": bool(_read_quark_cookie()),
                 "last_run": state.get("last_run"),
                 "last_summary": state.get("last_summary", []),
