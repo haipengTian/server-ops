@@ -1184,6 +1184,135 @@ def test_cn_platform_rankings_and_special_unreleased_filters():
             mod.EMBY_API_KEY = orig_emby_key
 
 
+def test_subscription_poll_speedup_round_robin_cooldown_and_emby_preskip():
+    import asyncio
+    import tempfile
+    import time
+
+    # 1. Emby movie index & pre-skip helper
+    emby_idx = mod._build_emby_movie_index([
+        {"Name": "星际穿越", "ProductionYear": 2014, "Type": "Movie", "ProviderIds": {"Tmdb": "157336"}},
+        {"Name": "庆余年", "ProductionYear": 2019, "Type": "Series", "ProviderIds": {"Tmdb": "96316"}},
+    ])
+    assert mod._sub_movie_already_in_emby({"type": "电影", "name": "Interstellar", "tmdbid": 157336}, emby_idx) is True
+    assert mod._sub_movie_already_in_emby({"type": "电影", "name": "星际穿越", "year": "2014"}, emby_idx) is True
+    assert mod._sub_movie_already_in_emby({"type": "电影", "name": "新电影", "year": "2026"}, emby_idx) is False
+    # Series must NOT be skipped by movie pre-skip (may still need new episodes)
+    assert mod._sub_movie_already_in_emby({"type": "电视剧", "name": "庆余年", "tmdbid": 96316}, emby_idx) is False
+
+    # 2. Round-robin ordering puts never-checked / oldest-checked first
+    ordered = mod._order_mp_subscriptions_for_poll(
+        [{"id": 1}, {"id": 2}, {"id": 3}],
+        {"1": {"last_checked_at": 200.0}, "2": {"last_checked_at": 100.0}},
+    )
+    assert [s["id"] for s in ordered] == [3, 2, 1]
+
+    # 3. End-to-end poll: Emby pre-skip + miss cooldown + round-robin + concurrency
+    with tempfile.TemporaryDirectory() as td:
+        orig_state_file = mod.MP_SUB_STATE_FILE
+        orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_jy_u, orig_jy_p = mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD
+        orig_ps_u, orig_ps_p = mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD
+        orig_emby_key = mod.EMBY_API_KEY
+        orig_list_subs = mod.mp_client.list_subscribes
+        orig_emby_list = mod.emby_client.list_library_items
+        orig_jy_search = mod.jyhui_client.search
+        orig_seed_search = mod.seedhub_client.search
+        orig_offline = mod.mp_client.add_offline_tasks
+        orig_sleep = mod.asyncio.sleep
+
+        searched_names = []
+        offline_calls = []
+
+        subs = [
+            {"id": 1, "name": "已在Emby的电影", "year": "2025", "type": "电影", "tmdbid": 9001},
+            {"id": 2, "name": "暂无资源冷门片", "year": "2026", "type": "电影", "tmdbid": 9002},
+            {"id": 3, "name": "热门新片", "year": "2026", "type": "电影", "tmdbid": 9003},
+        ]
+
+        async def fake_subs():
+            return list(subs)
+
+        async def fake_emby(limit=5000):
+            return [{"Name": "已在Emby的电影", "ProductionYear": 2025, "Type": "Movie", "ProviderIds": {"Tmdb": "9001"}}]
+
+        async def fake_jy_search(name, year="", max_pages=1, limit=10):
+            searched_names.append(name)
+            if name == "热门新片":
+                return {
+                    "results": [
+                        {
+                            "cloud_type": "jyhui",
+                            "title": "热门新片.2026.2160p.WEB-DL.H265.mkv",
+                            "url": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "score": 90,
+                        }
+                    ]
+                }
+            return {"results": []}
+
+        async def fake_seed_search(keyword, year="", limit=5):
+            return {"results": []}
+
+        async def fake_offline(urls, save_path="/待整理"):
+            offline_calls.append(urls)
+            return {"code": 0, "msg": "ok"}
+
+        async def no_sleep(_sec):
+            return None
+
+        try:
+            mod.MP_SUB_STATE_FILE = Path(td) / "mp_sub_state.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = "ju", "jp"
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = "", ""
+            mod.EMBY_API_KEY = "ek"
+            mod.mp_client.list_subscribes = fake_subs
+            mod.emby_client.list_library_items = fake_emby
+            mod.jyhui_client.search = fake_jy_search
+            mod.seedhub_client.search = fake_seed_search
+            mod.mp_client.add_offline_tasks = fake_offline
+            mod.asyncio.sleep = no_sleep
+
+            # Cycle 1: sub 1 skipped via Emby, sub 2 misses & enters miss cooldown, sub 3 fulfilled
+            r1 = asyncio.run(mod.poll_mp_subscriptions_once(dry_run=False, max_actions=10, concurrency=3))
+            assert r1["fulfilled"] == 1
+            assert r1["skipped"].get("already_in_emby") == 1
+            assert "已在Emby的电影" not in searched_names
+            assert set(searched_names) == {"暂无资源冷门片", "热门新片"}
+            assert len(offline_calls) == 1
+
+            # Cycle 2 right after: sub 2 MUST be skipped by miss_cooldown_skip (NOT re-searched!)
+            searched_names.clear()
+            r2 = asyncio.run(mod.poll_mp_subscriptions_once(dry_run=False, max_actions=10, concurrency=3))
+            assert r2["scanned"] == 0
+            assert r2["skipped"].get("miss_cooldown_skip") == 1
+            assert r2["skipped"].get("already_in_emby") == 1
+            assert searched_names == []
+
+            # Explicit target_sub_id=2 bypasses miss cooldown
+            r3 = asyncio.run(mod.poll_mp_subscriptions_once(target_sub_id=2, dry_run=False))
+            assert r3["scanned"] == 1
+            assert searched_names == ["暂无资源冷门片"]
+        finally:
+            mod.MP_SUB_STATE_FILE = orig_state_file
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = orig_jy_u, orig_jy_p
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = orig_ps_u, orig_ps_p
+            mod.EMBY_API_KEY = orig_emby_key
+            mod.mp_client.list_subscribes = orig_list_subs
+            mod.emby_client.list_library_items = orig_emby_list
+            mod.jyhui_client.search = orig_jy_search
+            mod.seedhub_client.search = orig_seed_search
+            mod.mp_client.add_offline_tasks = orig_offline
+            mod.asyncio.sleep = orig_sleep
+
+    # 4. Schema exposes background flag on manage_mp_subscriptions and manage_ranking_sync
+    tools_by_name = {t["name"]: t for t in mod.TOOLS}
+    assert "background" in tools_by_name["manage_mp_subscriptions"]["inputSchema"]["properties"]
+    assert "background" in tools_by_name["manage_ranking_sync"]["inputSchema"]["properties"]
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -1205,4 +1334,5 @@ if __name__ == "__main__":
     test_seedhub_subscription_poll_integration()
     test_ranking_sync_initial_bulk_and_incremental_dedupe()
     test_cn_platform_rankings_and_special_unreleased_filters()
+    test_subscription_poll_speedup_round_robin_cooldown_and_emby_preskip()
     print("ALL_MCP_TESTS_OK")
