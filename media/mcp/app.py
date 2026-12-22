@@ -37,7 +37,7 @@ SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 RANK_SYNC_STATE_FILE = DATA_DIR / "ranking_sync_state.json"
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -88,13 +88,31 @@ RANK_SYNC_START_DELAY_SECONDS = max(0, int(os.environ.get("RANK_SYNC_START_DELAY
 RANK_SYNC_INITIAL_LIMIT = max(1, int(os.environ.get("RANK_SYNC_INITIAL_LIMIT", "300")))
 RANK_SYNC_DAILY_LIMIT = max(1, int(os.environ.get("RANK_SYNC_DAILY_LIMIT", "100")))
 RANK_SYNC_SOURCE_COUNT = max(10, min(int(os.environ.get("RANK_SYNC_SOURCE_COUNT", "50")), 100))
+RANK_SYNC_EXCLUDE_SPECIALS = os.environ.get("RANK_SYNC_EXCLUDE_SPECIALS", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+RANK_SYNC_EXCLUDE_UNRELEASED = os.environ.get("RANK_SYNC_EXCLUDE_UNRELEASED", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 RANK_SYNC_SOURCES = (
-    ("douban_movie_hot", "豆瓣热门电影", "movie"),
-    ("douban_tv_hot", "豆瓣热门电视剧", "tv"),
+    ("qq_tv_hot", "腾讯视频热播剧", "tv"),
+    ("iqiyi_tv_hot", "爱奇艺热播剧", "tv"),
     ("douban_tv_weekly_chinese", "豆瓣国产剧周榜", "tv"),
-    ("douban_tv_weekly_global", "豆瓣全球剧集周榜", "tv"),
+    ("qq_movie_hot", "腾讯视频热播电影", "movie"),
+    ("iqiyi_movie_hot", "爱奇艺热播电影", "movie"),
+    ("douban_movie_hot", "豆瓣热门电影", "movie"),
+    ("qq_anime_hot", "腾讯视频热播动漫", "tv"),
+    ("iqiyi_anime_hot", "爱奇艺热播动漫", "tv"),
     ("douban_tv_animation", "豆瓣动画剧集", "tv"),
     ("douban_showing", "豆瓣正在热映", "movie"),
+    ("douban_tv_hot", "豆瓣热门电视剧", "tv"),
+    ("douban_tv_weekly_global", "豆瓣全球剧集周榜", "tv"),
     ("tmdb_trending", "TMDB流行趋势", "all"),
 )
 ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
@@ -1656,6 +1674,65 @@ class MoviePilotClient:
             return body
         data = body.get("data") if isinstance(body, dict) else None
         return data if isinstance(data, list) else []
+
+    async def search_media(self, title: str, media_type: str = "", year: str = "") -> Optional[Dict[str, Any]]:
+        """Search MoviePilot media metadata (TMDB/Douban) to resolve exact ID and release_date."""
+        kw = (title or "").strip()
+        if not kw or not (MP_API_TOKEN or (MP_USERNAME and MP_PASSWORD)):
+            return None
+        params: Dict[str, Any] = {"title": kw, "page": 1, "count": 5}
+        try:
+            if MP_API_TOKEN:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(
+                        f"{MP_URL}/api/v1/media/search",
+                        headers={"X-API-KEY": MP_API_TOKEN},
+                        params=params,
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+            else:
+                body = await self._bearer_request("GET", "/api/v1/media/search", params=params, timeout=15.0)
+        except Exception:
+            return None
+        rows = body if isinstance(body, list) else ((body.get("data") if isinstance(body, dict) else None) or [])
+        if not isinstance(rows, list) or not rows:
+            return None
+
+        want_type = _normalize_rank_media_type(media_type) if media_type else ""
+        want_norm = _norm_text(_strip_ranking_season_suffix(kw))
+        best: Optional[Dict[str, Any]] = None
+        best_score = -1
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rtitle = str(row.get("title") or row.get("name") or "").strip()
+            if not rtitle:
+                continue
+            rtype = _normalize_rank_media_type(row.get("type") or row.get("media_type"))
+            if want_type and rtype != want_type:
+                continue
+            ryear = str(row.get("year") or "").strip()
+            if year and year.isdigit() and ryear and ryear.isdigit() and abs(int(ryear) - int(year)) > 1:
+                continue
+            rnorm = _norm_text(_strip_ranking_season_suffix(rtitle))
+            sc = 0
+            if want_norm and rnorm == want_norm:
+                sc += 50
+            elif want_norm and (want_norm in rnorm or rnorm in want_norm):
+                sc += 25
+            else:
+                continue
+            if year and ryear == year:
+                sc += 15
+            if row.get("tmdb_id"):
+                sc += 10
+            if row.get("release_date"):
+                sc += 5
+            if sc > best_score:
+                best_score = sc
+                best = row
+        return best
 
     async def create_subscribe(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Create one MoviePilot subscription through the authenticated user API."""
@@ -5525,25 +5602,253 @@ def _strip_ranking_season_suffix(title: str) -> str:
     return cleaned or str(title or "").strip()
 
 
+RANKING_SPECIAL_RE = re.compile(
+    r"(?:首映礼|颁奖礼|颁奖典礼|晚会|春晚|跨年晚会|跨年演唱会|跨年盛典|演唱会|音乐会|巡演|巡回演出|幕后|花絮|特辑|"
+    r"特别节目|特别篇|先导片|预告片?|彩蛋|回顾|盛典|嘉年华|红毯|发布会|圣诞大游行|短视频|"
+    r"开心锤锤|\b(?:premiere|parade|awards?|ceremony|concert|tour|special|making\s+of|"
+    r"behind\s+the\s+scenes|featurette|recap|preview|trailer|gala|countdown)\b)",
+    re.I,
+)
+CN_PLATFORM_TITLE_SUFFIX_RE = re.compile(
+    r"(?:\s*[\[\(（【]\s*(?:普通话版?|国语版?|粤语版?|日语版?|中文版?|英文版?|方言版?|4K|杜比|臻彩)[^\]\)）】]{0,12}[\]\)）】]"
+    r"|\s+(?:普通话版?|国语版?|粤语版?|日语版?))+\s*$",
+    re.I,
+)
+QQ_VIDEO_PAGE_API = "https://pbaccess.video.qq.com/trpc.vector_layout.page_view.PageService/getPage?video_appid=3000010"
+IQIYI_RECOMMEND_API = "https://pcw-api.iqiyi.com/search/recommend/list"
+
+
+def _clean_cn_platform_title(title: str) -> str:
+    cleaned = CN_PLATFORM_TITLE_SUFFIX_RE.sub("", str(title or "").strip()).strip()
+    return cleaned or str(title or "").strip()
+
+
+def _parse_ranking_release_date(raw_date: Any, fallback_year: str = "") -> Optional[datetime]:
+    """Parse YYYY-MM-DD / YYYY.MM.DD / YYYY-MM / MM.DD release dates into UTC midnight datetime."""
+    s = str(raw_date or "").strip()
+    if not s:
+        return None
+    m_full = re.search(r"\b((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})\b", s)
+    if m_full:
+        try:
+            return datetime(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    m_ym = re.search(r"\b((?:19|20)\d{2})[-/.年](\d{1,2})(?!\d)", s)
+    if m_ym:
+        try:
+            return datetime(int(m_ym.group(1)), int(m_ym.group(2)), 1, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    m_md = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})", s)
+    if m_md and fallback_year and re.fullmatch(r"(?:19|20)\d{2}", fallback_year):
+        try:
+            return datetime(int(fallback_year), int(m_md.group(1)), int(m_md.group(2)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _is_special_ranking_item(title: str, season: Optional[int] = None, description: str = "") -> bool:
+    """Return True if a ranking entry is a special/premiere/parade/event/short-skit rather than a feature film or TV season."""
+    if season is not None and int(season) == 0:
+        return True
+    t = str(title or "").strip()
+    if not t:
+        return True
+    if RANKING_SPECIAL_RE.search(t):
+        return True
+    if is_non_feature_media(t):
+        return True
+    desc = str(description or "")
+    if "原创搞笑短视频" in desc or "微短剧" in desc:
+        return True
+    return False
+
+
+def _ranking_filter_reason(
+    item: Dict[str, Any],
+    today: Optional[datetime] = None,
+    exclude_specials: bool = RANK_SYNC_EXCLUDE_SPECIALS,
+    exclude_unreleased: bool = RANK_SYNC_EXCLUDE_UNRELEASED,
+) -> Optional[str]:
+    """Return skip reason ('special' or 'unreleased') if a normalized ranking item should be excluded, else None."""
+    now_day = (today or datetime.now(timezone.utc)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if exclude_specials and _is_special_ranking_item(
+        str(item.get("title") or ""),
+        season=item.get("season"),
+        description=str(item.get("description") or ""),
+    ):
+        return "special"
+    if exclude_unreleased:
+        if item.get("is_advance"):
+            return "unreleased"
+        if item.get("type") == "电视剧" and item.get("latest_order") is not None:
+            try:
+                if int(item["latest_order"]) <= 0:
+                    return "unreleased"
+            except (TypeError, ValueError):
+                pass
+        rd = _parse_ranking_release_date(item.get("release_date"), fallback_year=str(item.get("year") or ""))
+        if rd is not None and rd > now_day:
+            return "unreleased"
+        yr = str(item.get("year") or "").strip()
+        if yr.isdigit() and int(yr) > now_day.year:
+            return "unreleased"
+    return None
+
+
+def _interleave_ranking_sources(by_source: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Round-robin interleave items across ranking sources so domestic/foreign/movie/TV/anime share quota evenly."""
+    out: List[Dict[str, Any]] = []
+    if not by_source:
+        return out
+    max_len = max((len(lst) for lst in by_source), default=0)
+    for idx in range(max_len):
+        for lst in by_source:
+            if idx < len(lst):
+                out.append(lst[idx])
+    return out
+
+
+async def fetch_iqiyi_ranking(channel_id: int, media_type: str, count: int = 30) -> List[Dict[str, Any]]:
+    """Fetch iQIYI public hot ranking list (channel 1=movie, 2=tv, 4=anime)."""
+    ret_num = max(5, min(int(count or 30), 50))
+    headers = {**BROWSER_HEADERS, "Referer": "https://www.iqiyi.com/"}
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        resp = await client.get(
+            IQIYI_RECOMMEND_API,
+            headers=headers,
+            params={"channel_id": channel_id, "data_type": 1, "mode": 11, "page_id": 1, "ret_num": ret_num},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+    rows = (body.get("data") or {}).get("list") or []
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        raw_name = str(r.get("name") or r.get("title") or "").strip()
+        title = _clean_cn_platform_title(raw_name)
+        if not title:
+            continue
+        period = str(r.get("period") or r.get("releaseDate") or "").strip()
+        ym = YEAR_RE.search(period)
+        year = ym.group(1) if ym else ""
+        out.append(
+            {
+                "title": title,
+                "type": media_type,
+                "year": year,
+                "release_date": period,
+                "description": str(r.get("description") or "").strip(),
+                "is_advance": bool(r.get("isAdvance")),
+                "latest_order": r.get("latestOrder") if media_type == "电视剧" else None,
+                "needs_media_resolve": True,
+            }
+        )
+    return out
+
+
+async def fetch_qq_video_ranking(channel_id: str, media_type: str, count: int = 30) -> List[Dict[str, Any]]:
+    """Fetch Tencent Video public hot/new ranking list (100113=tv, 100173=movie, 100119=anime)."""
+    sorts = ("75", "79") if channel_id in ("100113", "100173") else ("75", "21")
+    headers = {
+        **BROWSER_HEADERS,
+        "Content-Type": "application/json",
+        "Origin": "https://v.qq.com",
+        "Referer": "https://v.qq.com/",
+    }
+    raw_items: List[Dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        for sort_val in sorts:
+            payload = {
+                "page_context": {"page_index": "1"},
+                "page_params": {
+                    "page_id": "channel_list_second_page",
+                    "page_type": "operation",
+                    "channel_id": channel_id,
+                    "filter_params": f"sort={sort_val}",
+                    "page": "0",
+                },
+                "page_bypass_params": {
+                    "params": {
+                        "page_id": "channel_list_second_page",
+                        "page_type": "operation",
+                        "channel_id": channel_id,
+                        "filter_params": f"sort={sort_val}",
+                        "caller_id": "3000010",
+                        "platform_id": "2",
+                        "data_mode": "default",
+                        "user_mode": "default",
+                    },
+                    "scene": "operation",
+                    "app_version": "",
+                },
+            }
+            resp = await client.post(QQ_VIDEO_PAGE_API, headers=headers, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+            for card in (body.get("data") or {}).get("CardList") or []:
+                for child in ((card.get("children_list") or {}).get("list") or {}).get("cards") or []:
+                    p = child.get("params") or {}
+                    raw_title = str(p.get("title") or p.get("second_title") or "").strip()
+                    title = _clean_cn_platform_title(raw_title)
+                    if not title:
+                        continue
+                    norm_k = _norm_text(title)
+                    if norm_k in seen_titles:
+                        continue
+                    pub_date = str(p.get("publish_date") or "").strip()
+                    timelong = str(p.get("timelong") or "").strip()
+                    # Upcoming/placeholder entries on Tencent Video lack both publish_date and episode/duration info
+                    is_adv = (not pub_date and not timelong) or ("即将" in timelong) or ("预告" in timelong)
+                    ym = YEAR_RE.search(pub_date)
+                    year = ym.group(1) if ym else ""
+                    seen_titles.add(norm_k)
+                    raw_items.append(
+                        {
+                            "title": title,
+                            "type": media_type,
+                            "year": year,
+                            "release_date": pub_date,
+                            "description": str(p.get("second_title") or "").strip(),
+                            "is_advance": is_adv,
+                            "needs_media_resolve": True,
+                        }
+                    )
+                    if len(raw_items) >= max(5, min(int(count or 30), 60)):
+                        return raw_items
+    return raw_items
+
+
 def _normalize_ranking_item(item: Any, source_name: str = "", source_label: str = "") -> Optional[Dict[str, Any]]:
     if not isinstance(item, dict):
         return None
-    title = str(item.get("title") or item.get("name") or "").strip()
+    title = _clean_cn_platform_title(str(item.get("title") or item.get("name") or "").strip())
     if not title:
         return None
     media_type = _normalize_rank_media_type(item.get("type") or item.get("media_type"))
+    release_date = ""
+    for k in ("release_date", "first_air_date", "premiere", "period", "publish_date"):
+        v = str(item.get(k) or "").strip()
+        if v:
+            release_date = v
+            break
     year = str(item.get("year") or "").strip()
     if not re.fullmatch(r"(?:19|20)\d{2}", year):
         date_text = " ".join(
-            str(item.get(k) or "") for k in ("release_date", "first_air_date", "title_year", "premiere")
+            str(item.get(k) or "") for k in ("release_date", "first_air_date", "title_year", "premiere", "period", "publish_date")
         )
         ym = YEAR_RE.search(date_text)
         year = ym.group(1) if ym else ""
     try:
-        season_num = int(item.get("season")) if item.get("season") not in (None, "") else 0
+        raw_season = item.get("season")
+        season_num = int(raw_season) if raw_season not in (None, "") else None
     except (TypeError, ValueError):
-        season_num = 0
-    season = season_num if media_type == "电视剧" and season_num > 0 else None
+        season_num = None
+    season = season_num if (media_type == "电视剧" and season_num is not None and season_num >= 0) else None
 
     source = ""
     media_id = ""
@@ -5568,11 +5873,11 @@ def _normalize_ranking_item(item: Any, source_name: str = "", source_label: str 
     if item.get("bangumi_id"):
         id_keys.append(f"bangumi:{item['bangumi_id']}")
     base = _ranking_base_key(title, media_type, year)
-    primary = id_keys[0] if id_keys else (f"{base}:s{season}" if season else base)
+    primary = id_keys[0] if id_keys else (f"{base}:s{season}" if (season and season > 0) else base)
     payload: Dict[str, Any] = {"name": title, "type": media_type}
     if year:
         payload["year"] = year
-    if season:
+    if season and season > 0:
         payload["season"] = season
     if source and media_id:
         payload["media_source"] = source
@@ -5582,6 +5887,11 @@ def _normalize_ranking_item(item: Any, source_name: str = "", source_label: str 
         "year": year,
         "type": media_type,
         "season": season,
+        "release_date": release_date,
+        "description": str(item.get("description") or item.get("overview") or "").strip(),
+        "is_advance": bool(item.get("is_advance")),
+        "latest_order": item.get("latest_order"),
+        "needs_media_resolve": bool(item.get("needs_media_resolve")) or (not source and not media_id),
         "source": source,
         "media_id": media_id,
         "id_keys": list(dict.fromkeys(id_keys)),
@@ -5686,8 +5996,28 @@ def _mark_ranking_known(normalized: Dict[str, Any], known: Dict[str, set[str]]) 
             known["anysub"].add(normalized["base"])
 
 
+async def fetch_ranking_source_rows(source_name: str, count: int = RANK_SYNC_SOURCE_COUNT) -> List[Dict[str, Any]]:
+    """Dispatch ranking source fetch across Tencent Video, iQIYI, and MoviePilot built-in Douban/TMDB lists."""
+    if source_name == "qq_tv_hot":
+        return await fetch_qq_video_ranking("100113", "电视剧", count=count)
+    if source_name == "qq_movie_hot":
+        return await fetch_qq_video_ranking("100173", "电影", count=count)
+    if source_name == "qq_anime_hot":
+        return await fetch_qq_video_ranking("100119", "电视剧", count=count)
+    if source_name == "iqiyi_tv_hot":
+        return await fetch_iqiyi_ranking(2, "电视剧", count=count)
+    if source_name == "iqiyi_movie_hot":
+        return await fetch_iqiyi_ranking(1, "电影", count=count)
+    if source_name == "iqiyi_anime_hot":
+        return await fetch_iqiyi_ranking(4, "电视剧", count=count)
+    params: Dict[str, Any] = {"page": 1}
+    if source_name != "tmdb_trending":
+        params["count"] = count
+    return await mp_client.get_ranking(source_name, params=params)
+
+
 async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> Dict[str, Any]:
-    """Daily ranking-driven import: initial bulk creates subscriptions, later cycles only fill missing entries."""
+    """Daily ranking-driven import (Tencent/iQIYI/Douban/TMDB): filters specials & unreleased titles, dedupes, and creates missing subscriptions."""
     async with rank_sync_lock:
         if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
             return {
@@ -5704,27 +6034,33 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
         limit = RANK_SYNC_DAILY_LIMIT if initialized else RANK_SYNC_INITIAL_LIMIT
         errors: List[str] = []
         source_counts: Dict[str, int] = {}
-        normalized_items: List[Dict[str, Any]] = []
+        per_source_items: List[List[Dict[str, Any]]] = []
 
         for source_name, source_label, _kind in RANK_SYNC_SOURCES:
-            params: Dict[str, Any] = {"page": 1}
-            if source_name != "tmdb_trending":
-                params["count"] = RANK_SYNC_SOURCE_COUNT
             try:
-                rows = await mp_client.get_ranking(source_name, params=params)
+                rows = await fetch_ranking_source_rows(source_name, count=RANK_SYNC_SOURCE_COUNT)
                 source_counts[source_name] = len(rows)
+                bucket: List[Dict[str, Any]] = []
                 for row in rows:
                     normalized = _normalize_ranking_item(row, source_name, source_label)
                     if normalized:
-                        normalized_items.append(normalized)
+                        bucket.append(normalized)
+                if bucket:
+                    per_source_items.append(bucket)
             except Exception as exc:
                 source_counts[source_name] = 0
                 errors.append(f"{source_name}: {exc}")
                 logger.warning("Ranking source %s failed: %s", source_name, exc)
 
+        # Interleave across all sources so Tencent/iQIYI/Douban/TMDB & movie/TV/anime share quota evenly
+        interleaved = _interleave_ranking_sources(per_source_items)
         unique: Dict[str, Dict[str, Any]] = {}
-        for item in normalized_items:
-            unique.setdefault(item["primary"], item)
+        seen_bases: set[str] = set()
+        for item in interleaved:
+            if item["primary"] in unique or item["base"] in seen_bases:
+                continue
+            unique[item["primary"]] = item
+            seen_bases.add(item["base"])
         candidates = list(unique.values())
 
         # Without the current subscription list we cannot safely dedupe; abort instead of creating duplicates.
@@ -5756,13 +6092,16 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
             logger.warning("Ranking sync Emby library dedupe failed: %s", exc)
 
         known = _build_ranking_known_index(subscriptions, library_items)
+        now_dt = datetime.now(timezone.utc)
         now_ts = time.time()
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = now_dt.isoformat()
         processed = 0
         created = 0
         existing = 0
         failed = 0
         skipped_known = 0
+        skipped_special = 0
+        skipped_unreleased = 0
         deferred = 0
         samples: List[Dict[str, Any]] = []
 
@@ -5783,6 +6122,15 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
             }
 
         for item in candidates:
+            # 1. Early filter specials and obviously unreleased titles
+            skip_reason = _ranking_filter_reason(item, today=now_dt)
+            if skip_reason == "special":
+                skipped_special += 1
+                continue
+            if skip_reason == "unreleased":
+                skipped_unreleased += 1
+                continue
+
             if _ranking_is_known(item, known):
                 skipped_known += 1
                 continue
@@ -5799,6 +6147,47 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
                 ):
                     skipped_known += 1
                     continue
+
+            # 2. Enrich platform items (Tencent/iQIYI) or current-year items missing exact release_date via MoviePilot TMDB search
+            needs_date_check = (
+                RANK_SYNC_EXCLUDE_UNRELEASED
+                and _parse_ranking_release_date(item.get("release_date"), fallback_year=str(item.get("year") or "")) is None
+                and (not item.get("year") or int(item["year"]) >= now_dt.year)
+            )
+            if item.get("needs_media_resolve") or needs_date_check:
+                meta = await mp_client.search_media(item["title"], media_type=item["type"], year=item.get("year") or "")
+                if meta:
+                    if meta.get("release_date"):
+                        item["release_date"] = str(meta["release_date"])
+                    if meta.get("year") and not item.get("year"):
+                        item["year"] = str(meta["year"])
+                        item["payload"]["year"] = item["year"]
+                    if meta.get("tmdb_id") and not item.get("media_id"):
+                        tid = str(meta["tmdb_id"])
+                        item["source"] = "themoviedb"
+                        item["media_id"] = tid
+                        item["payload"]["media_source"] = "themoviedb"
+                        item["payload"]["media_id"] = tid
+                        for k in _ranking_identity_keys("themoviedb", tid):
+                            if k not in item["id_keys"]:
+                                item["id_keys"].append(k)
+                        item["primary"] = item["id_keys"][0]
+                    # Re-check filter & known index with authoritative TMDB metadata
+                    post_reason = _ranking_filter_reason(item, today=now_dt)
+                    if post_reason == "special":
+                        skipped_special += 1
+                        continue
+                    if post_reason == "unreleased":
+                        skipped_unreleased += 1
+                        continue
+                    if _ranking_is_known(item, known):
+                        skipped_known += 1
+                        continue
+                elif item.get("needs_media_resolve") and not item.get("media_id"):
+                    # Skip unresolvable platform skits/non-standard entries to keep MoviePilot clean
+                    skipped_special += 1
+                    continue
+
             if processed >= limit:
                 deferred += 1
                 continue
@@ -5811,6 +6200,7 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
                             "year": item["year"],
                             "type": item["type"],
                             "season": item.get("season"),
+                            "release_date": item.get("release_date") or "",
                             "source": item.get("ranking_source"),
                             "key": item["primary"],
                         }
@@ -5828,7 +6218,7 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
                     created += 1
                     record_seen(item, "subscribed")
                     if len(samples) < 30:
-                        samples.append({"title": item["title"], "year": item["year"], "type": item["type"]})
+                        samples.append({"title": item["title"], "year": item["year"], "type": item["type"], "source": item.get("ranking_source")})
                     _mark_ranking_known(item, known)
                 elif any(k in msg.lower() or k in msg for k in ("已订阅", "已存在", "已经订阅", "exist", "duplicate")):
                     existing += 1
@@ -5854,6 +6244,8 @@ async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> D
             "existing": existing,
             "failed": failed,
             "already_known": skipped_known,
+            "skipped_special": skipped_special,
+            "skipped_unreleased": skipped_unreleased,
             "deferred": deferred,
             "sources": source_counts,
             "samples": samples,
@@ -6334,7 +6726,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_ranking_sync",
-        "description": "榜单驱动自动订阅：每天从 MoviePilot 的豆瓣热门电影/热门电视剧/国产剧周榜/全球剧集周榜/动画剧集/正在热映/TMDB趋势等榜单读取条目，自动去重 MoviePilot 已有订阅和 Emby 已入库媒体，并创建缺失订阅。首次启用按较大额度批量补录，之后只增量补齐榜单上的新条目。status=查状态，dry_run=预演不创建，run_now=立即执行一轮（并重试此前失败的条目）。",
+        "description": "榜单驱动自动订阅：每天轮询交错抓取腾讯视频（热播剧/电影/动漫）、爱奇艺（热播剧/电影/动漫）、豆瓣（国产剧周榜/热门电影/热门电视剧/动画剧集/正在热映/全球剧集周榜）与 TMDB 流行趋势，自动过滤特别节目/首映礼/晚会与未上映/未开播片目，去重 MoviePilot 已有订阅与 Emby 已入库媒体，并自动补录缺失订阅。status=查状态，dry_run=预演不创建，run_now=立即执行一轮。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -6704,6 +7096,8 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
                 "initial_limit": RANK_SYNC_INITIAL_LIMIT,
                 "daily_limit": RANK_SYNC_DAILY_LIMIT,
                 "source_count": RANK_SYNC_SOURCE_COUNT,
+                "exclude_specials": bool(RANK_SYNC_EXCLUDE_SPECIALS),
+                "exclude_unreleased": bool(RANK_SYNC_EXCLUDE_UNRELEASED),
                 "sources": [name for name, _label, _kind in RANK_SYNC_SOURCES],
                 "initialized": bool(state.get("initialized")),
                 "cycles": int(state.get("cycles") or 0),

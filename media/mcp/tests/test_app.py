@@ -951,7 +951,9 @@ def test_ranking_sync_initial_bulk_and_incremental_dedupe():
         orig_state_file = mod.RANK_SYNC_STATE_FILE
         orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
         orig_initial, orig_daily = mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT
+        orig_sources = mod.RANK_SYNC_SOURCES
         orig_get_ranking = mod.mp_client.get_ranking
+        orig_search_media = mod.mp_client.search_media
         orig_list_subs = mod.mp_client.list_subscribes
         orig_create_sub = mod.mp_client.create_subscribe
         orig_emby_list = mod.emby_client.list_library_items
@@ -995,6 +997,9 @@ def test_ranking_sync_initial_bulk_and_incremental_dedupe():
         async def fake_get_ranking(name, params=None):
             return list(rankings.get(name) or [])
 
+        async def fake_search_media(title, media_type="", year=""):
+            return None
+
         async def fake_list_subs():
             return list(subscriptions)
 
@@ -1010,51 +1015,173 @@ def test_ranking_sync_initial_bulk_and_incremental_dedupe():
             mod.RANK_SYNC_STATE_FILE = Path(td) / "ranking_sync_state.json"
             mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
             mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT = 2, 1
+            mod.RANK_SYNC_SOURCES = (
+                ("douban_movie_hot", "豆瓣热门电影", "movie"),
+                ("douban_tv_hot", "豆瓣热门电视剧", "tv"),
+            )
             mod.EMBY_API_KEY = "emby-key"
             mod.mp_client.get_ranking = fake_get_ranking
+            mod.mp_client.search_media = fake_search_media
             mod.mp_client.list_subscribes = fake_list_subs
             mod.mp_client.create_subscribe = fake_create_sub
             mod.emby_client.list_library_items = fake_emby_list
 
-            # dry-run 不创建订阅、不写状态文件，只按首次额度预演
+            # dry-run 不创建订阅、不写状态文件，按轮询交错和首次额度预演
             preview = asyncio.run(mod.rank_sync_once(dry_run=True))
             assert preview["ok"] is True and preview["mode"] == "initial"
             assert preview["processed"] == 2 and preview["created"] == 0
             assert preview["already_known"] == 3 and preview["deferred"] == 2
             assert created == [] and not mod.RANK_SYNC_STATE_FILE.exists()
 
-            # 首次批量：跳过已有订阅和 Emby 已入库条目，按 INITIAL_LIMIT=2 创建两条新订阅
+            # 首次批量：轮询交错先各取 1 部（新剧一 + 新片一），避免单榜占满额度
             first = asyncio.run(mod.rank_sync_once())
             assert first["mode"] == "initial" and first["created"] == 2 and first["deferred"] == 2
             assert first["already_known"] == 3
-            assert [p["name"] for p in created] == ["新片一", "新片二"]
-            assert created[0]["media_source"] == "themoviedb" and created[0]["media_id"] == "301"
-            assert created[1]["media_source"] == "douban" and created[1]["media_id"] == "302"
+            assert [p["name"] for p in created] == ["新剧一", "新片一"]
+            assert created[0]["media_source"] == "themoviedb" and created[0]["media_id"] == "401"
+            assert created[1]["media_source"] == "themoviedb" and created[1]["media_id"] == "301"
             state = mod._load_json(mod.RANK_SYNC_STATE_FILE, {})
             assert state["initialized"] is True
             assert state["last_summary"]["created"] == 2
 
-            # 第二次已是增量模式：已成功的两条被跳过，按 DAILY_LIMIT=1 只创建一条新剧订阅
+            # 第二次已是增量模式：已成功的两条被跳过，按 DAILY_LIMIT=1 创建下一条
             second = asyncio.run(mod.rank_sync_once())
             assert second["mode"] == "incremental" and second["created"] == 1 and second["deferred"] == 1
-            assert created[-1]["name"] == "新剧一"
-            assert created[-1]["season"] == 1 and created[-1]["type"] == "电视剧"
-            assert created[-1]["media_source"] == "themoviedb" and created[-1]["media_id"] == "401"
+            assert created[-1]["name"] == "新剧二" and created[-1]["season"] == 2
             assert len(created) == 3
 
             # 手动 run_now 使用 retry_failed 语义不影响本轮去重
             third = asyncio.run(mod.rank_sync_once(retry_failed=True))
             assert third["mode"] == "incremental" and third["created"] == 1
-            assert created[-1]["name"] == "新剧二" and created[-1]["season"] == 2
+            assert created[-1]["name"] == "新片二" and created[-1]["media_id"] == "302"
         finally:
             mod.RANK_SYNC_STATE_FILE = orig_state_file
             mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
             mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT = orig_initial, orig_daily
+            mod.RANK_SYNC_SOURCES = orig_sources
             mod.EMBY_API_KEY = orig_emby_key
             mod.mp_client.get_ranking = orig_get_ranking
+            mod.mp_client.search_media = orig_search_media
             mod.mp_client.list_subscribes = orig_list_subs
             mod.mp_client.create_subscribe = orig_create_sub
             mod.emby_client.list_library_items = orig_emby_list
+
+
+def test_cn_platform_rankings_and_special_unreleased_filters():
+    import asyncio
+    import tempfile
+    from datetime import datetime, timezone
+
+    # 1. Title suffix cleanup for Tencent / iQIYI
+    assert mod._clean_cn_platform_title("飞常日志2[普通话版]") == "飞常日志2"
+    assert mod._clean_cn_platform_title("名侦探柯南 普通话") == "名侦探柯南"
+    assert mod._clean_cn_platform_title("间谍过家家 第2季[日语版]") == "间谍过家家 第2季"
+
+    # 2. Release date parsing & special / unreleased filters
+    today = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    assert mod._parse_ranking_release_date("2026-12-25").day == 25
+    assert mod._parse_ranking_release_date("12.28", fallback_year="2026").month == 12
+    assert mod._ranking_filter_reason({"title": "复仇者联盟5：全球首映礼", "type": "电影", "year": "2026"}, today=today) == "special"
+    assert mod._ranking_filter_reason({"title": "Disney Parks Magical Christmas Day Parade 2026", "type": "电影", "year": "2026"}, today=today) == "special"
+    assert mod._ranking_filter_reason({"title": "开心锤锤 第一季", "type": "电视剧", "year": "2020"}, today=today) == "special"
+    assert mod._ranking_filter_reason({"title": "某番剧", "type": "电视剧", "season": 0, "year": "2026"}, today=today) == "special"
+    assert mod._ranking_filter_reason({"title": "读心仵作", "type": "电视剧", "year": "2027", "release_date": "2027-02-26"}, today=today) == "unreleased"
+    assert mod._ranking_filter_reason({"title": "跨年新片", "type": "电影", "year": "2026", "release_date": "2026-12-25"}, today=today) == "unreleased"
+    assert mod._ranking_filter_reason({"title": "银发合唱团", "type": "电视剧", "year": "2026", "latest_order": 0}, today=today) == "unreleased"
+    assert mod._ranking_filter_reason({"title": "剑来剧场版", "type": "电影", "is_advance": True}, today=today) == "unreleased"
+    # Released feature films/dramas pass cleanly
+    assert mod._ranking_filter_reason({"title": "云初令", "type": "电视剧", "year": "2026", "release_date": "2026-12-15", "latest_order": 24}, today=today) is None
+    assert mod._ranking_filter_reason({"title": "欢迎来龙餐馆", "type": "电影", "year": "2026", "release_date": "2026-08-11"}, today=today) is None
+
+    # 3. Verify Tencent & iQIYI sources are registered in RANK_SYNC_SOURCES
+    src_names = {s[0] for s in mod.RANK_SYNC_SOURCES}
+    for req in ("qq_tv_hot", "qq_movie_hot", "qq_anime_hot", "iqiyi_tv_hot", "iqiyi_movie_hot", "iqiyi_anime_hot"):
+        assert req in src_names
+
+    # 4. End-to-end rank_sync_once with Tencent + iQIYI + TMDB release_date enrichment & filtering
+    with tempfile.TemporaryDirectory() as td:
+        orig_state_file = mod.RANK_SYNC_STATE_FILE
+        orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_sources = mod.RANK_SYNC_SOURCES
+        orig_fetch_rows = mod.fetch_ranking_source_rows
+        orig_search_media = mod.mp_client.search_media
+        orig_list_subs = mod.mp_client.list_subscribes
+        orig_create_sub = mod.mp_client.create_subscribe
+        orig_emby_list = mod.emby_client.list_library_items
+        orig_emby_key = mod.EMBY_API_KEY
+
+        created = []
+        fake_sources = {
+            "qq_tv_hot": [
+                {"title": "交锋", "type": "电视剧", "year": "2026", "release_date": "2026-09-06", "needs_media_resolve": True},
+                {"title": "开心锤锤 第一季", "type": "电视剧", "year": "2020", "release_date": "2020-12-30", "needs_media_resolve": True},
+            ],
+            "iqiyi_tv_hot": [
+                {"title": "云初令", "type": "电视剧", "year": "2026", "release_date": "2026-12-15", "latest_order": 24, "needs_media_resolve": True},
+                {"title": "未开播新剧", "type": "电视剧", "year": "2027", "release_date": "2027-03-01", "latest_order": 0, "needs_media_resolve": True},
+            ],
+            "douban_movie_hot": [
+                {"title": "复仇者联盟5：全球首映礼", "type": "电影", "year": "2026", "tmdb_id": 1870711},
+                {"title": "待映大片", "type": "电影", "year": "2026", "douban_id": "999"},
+                {"title": "欢迎来龙餐馆", "type": "电影", "year": "2026", "release_date": "2026-08-11", "tmdb_id": 55555},
+            ],
+        }
+        fake_tmdb = {
+            "交锋": {"title": "交锋", "type": "电视剧", "year": "2026", "release_date": "2026-09-06", "tmdb_id": 70001},
+            "云初令": {"title": "云初令", "type": "电视剧", "year": "2026", "release_date": "2026-12-09", "tmdb_id": 310818},
+            "待映大片": {"title": "待映大片", "type": "电影", "year": "2026", "release_date": "2099-01-01", "tmdb_id": 88888},
+        }
+
+        async def fake_fetch(name, count=50):
+            return list(fake_sources.get(name) or [])
+
+        async def fake_search(title, media_type="", year=""):
+            return fake_tmdb.get(title)
+
+        async def fake_subs():
+            return []
+
+        async def fake_emby(limit=5000):
+            return []
+
+        async def fake_create(payload):
+            created.append(dict(payload))
+            return {"success": True, "data": {"id": len(created)}}
+
+        try:
+            mod.RANK_SYNC_STATE_FILE = Path(td) / "rank_state.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.EMBY_API_KEY = "ek"
+            mod.RANK_SYNC_SOURCES = (
+                ("qq_tv_hot", "腾讯视频热播剧", "tv"),
+                ("iqiyi_tv_hot", "爱奇艺热播剧", "tv"),
+                ("douban_movie_hot", "豆瓣热门电影", "movie"),
+            )
+            mod.fetch_ranking_source_rows = fake_fetch
+            mod.mp_client.search_media = fake_search
+            mod.mp_client.list_subscribes = fake_subs
+            mod.mp_client.create_subscribe = fake_create
+            mod.emby_client.list_library_items = fake_emby
+
+            res = asyncio.run(mod.rank_sync_once(dry_run=False))
+            assert res["ok"] is True
+            assert res["created"] == 3
+            assert res["skipped_special"] == 2
+            assert res["skipped_unreleased"] == 2
+            names = [c["name"] for c in created]
+            assert names == ["交锋", "云初令", "欢迎来龙餐馆"]
+            assert created[0]["media_source"] == "themoviedb" and created[0]["media_id"] == "70001"
+            assert created[1]["media_source"] == "themoviedb" and created[1]["media_id"] == "310818"
+        finally:
+            mod.RANK_SYNC_STATE_FILE = orig_state_file
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
+            mod.RANK_SYNC_SOURCES = orig_sources
+            mod.fetch_ranking_source_rows = orig_fetch_rows
+            mod.mp_client.search_media = orig_search_media
+            mod.mp_client.list_subscribes = orig_list_subs
+            mod.mp_client.create_subscribe = orig_create_sub
+            mod.emby_client.list_library_items = orig_emby_list
+            mod.EMBY_API_KEY = orig_emby_key
 
 
 if __name__ == "__main__":
@@ -1077,4 +1204,5 @@ if __name__ == "__main__":
     test_pansou_subscription_fallback()
     test_seedhub_subscription_poll_integration()
     test_ranking_sync_initial_bulk_and_incremental_dedupe()
+    test_cn_platform_rankings_and_special_unreleased_filters()
     print("ALL_MCP_TESTS_OK")
