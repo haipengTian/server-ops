@@ -35,8 +35,9 @@ MP_SUB_STATE_FILE = DATA_DIR / "mp_sub_state.json"
 ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
+RANK_SYNC_STATE_FILE = DATA_DIR / "ranking_sync_state.json"
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -78,9 +79,24 @@ MIKAN_BASE_URLS = [
     if u.strip()
 ]
 MIKAN_POLL_MINUTES = max(5, int(os.environ.get("MIKAN_POLL_MINUTES", "30")))
-MP_SUB_POLL_MINUTES = max(10, int(os.environ.get("MP_SUB_POLL_MINUTES", "60")))
-MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "5")))
+MP_SUB_POLL_MINUTES = max(5, int(os.environ.get("MP_SUB_POLL_MINUTES", "15")))
+MP_SUB_MAX_PER_CYCLE = max(1, int(os.environ.get("MP_SUB_MAX_PER_CYCLE", "20")))
 MP_SUB_PANSOU_FALLBACK = os.environ.get("MP_SUB_PANSOU_FALLBACK", "true").strip().lower() not in ("0", "false", "no")
+RANK_SYNC_ENABLED = os.environ.get("RANK_SYNC_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+RANK_SYNC_POLL_MINUTES = max(60, int(os.environ.get("RANK_SYNC_POLL_MINUTES", "1440")))
+RANK_SYNC_START_DELAY_SECONDS = max(0, int(os.environ.get("RANK_SYNC_START_DELAY_SECONDS", "120")))
+RANK_SYNC_INITIAL_LIMIT = max(1, int(os.environ.get("RANK_SYNC_INITIAL_LIMIT", "300")))
+RANK_SYNC_DAILY_LIMIT = max(1, int(os.environ.get("RANK_SYNC_DAILY_LIMIT", "100")))
+RANK_SYNC_SOURCE_COUNT = max(10, min(int(os.environ.get("RANK_SYNC_SOURCE_COUNT", "50")), 100))
+RANK_SYNC_SOURCES = (
+    ("douban_movie_hot", "豆瓣热门电影", "movie"),
+    ("douban_tv_hot", "豆瓣热门电视剧", "tv"),
+    ("douban_tv_weekly_chinese", "豆瓣国产剧周榜", "tv"),
+    ("douban_tv_weekly_global", "豆瓣全球剧集周榜", "tv"),
+    ("douban_tv_animation", "豆瓣动画剧集", "tv"),
+    ("douban_showing", "豆瓣正在热映", "movie"),
+    ("tmdb_trending", "TMDB流行趋势", "all"),
+)
 ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
 SUBTITLE_POLL_MINUTES = max(5, int(os.environ.get("SUBTITLE_POLL_MINUTES", "20")))
 SUBTITLE_MAX_PER_CYCLE = max(1, int(os.environ.get("SUBTITLE_MAX_PER_CYCLE", "40")))
@@ -1624,6 +1640,27 @@ class MoviePilotClient:
             data = body.get("data")
             return data if isinstance(data, list) else []
 
+    async def get_ranking(self, name: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Fetch a MoviePilot v3 recommendation/ranking list."""
+        if not MP_API_TOKEN:
+            raise RuntimeError("未配置 MP_API_TOKEN，无法读取榜单")
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{MP_URL}/api/v1/recommend/{name}",
+                headers={"X-API-KEY": MP_API_TOKEN},
+                params=params or {},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        if isinstance(body, list):
+            return body
+        data = body.get("data") if isinstance(body, dict) else None
+        return data if isinstance(data, list) else []
+
+    async def create_subscribe(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Create one MoviePilot subscription through the authenticated user API."""
+        return await self._bearer_request("POST", "/api/v1/subscribe/", json_body=payload)
+
     async def transfer_115_share(self, share_url: str, pan_path: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
         if not MP_API_TOKEN:
             raise RuntimeError("未配置 MP_API_TOKEN，请填写 MoviePilot 系统设置中的 API 令牌")
@@ -2063,6 +2100,36 @@ class EmbyClient:
             resp.raise_for_status()
             items = (resp.json() or {}).get("Items") or []
             return items[0] if items else None
+
+    async def list_library_items(self, limit: int = 5000) -> List[Dict[str, Any]]:
+        """List movies/series already present in Emby (for ranking-sync dedupe)."""
+        if not EMBY_API_KEY:
+            return []
+        items: List[Dict[str, Any]] = []
+        page_size = 500
+        start = 0
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            while len(items) < limit:
+                resp = await client.get(
+                    f"{EMBY_URL}/emby/Items",
+                    headers={"X-Emby-Token": EMBY_API_KEY},
+                    params={
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Movie,Series",
+                        "Fields": "ProviderIds,ProductionYear",
+                        "StartIndex": start,
+                        "Limit": page_size,
+                    },
+                )
+                resp.raise_for_status()
+                batch = (resp.json() or {}).get("Items") or []
+                if not isinstance(batch, list) or not batch:
+                    break
+                items.extend(batch)
+                start += len(batch)
+                if len(batch) < page_size:
+                    break
+        return items[:limit]
 
 
 XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -4191,6 +4258,7 @@ quark_client = QuarkClient()
 openlist_client = OpenListClient()
 mikan_poll_lock = asyncio.Lock()
 mp_sub_poll_lock = asyncio.Lock()
+rank_sync_lock = asyncio.Lock()
 quark_sync_lock = asyncio.Lock()
 subtitle_sync_lock = asyncio.Lock()
 
@@ -4615,6 +4683,60 @@ async def poll_mikan_once(target_sub_id: Optional[str] = None) -> Dict[str, Any]
         return {"checked": len(summary), "submitted": total_submitted, "details": summary}
 
 
+def filter_seedhub_subscription_candidates(
+    details: List[Dict[str, Any]],
+    sub_name: str,
+    sub_year: str = "",
+    media_type: str = "电影",
+    season: Optional[int] = None,
+    tried_set: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Convert resolved SeedHub magnets into strict first-tier subscription candidates."""
+    tried = tried_set or set()
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for detail in details or []:
+        movie_title = str(detail.get("title") or "").strip()
+        movie_year = str(detail.get("year") or "").strip()
+        for magnet in detail.get("magnets") or []:
+            url = str(magnet.get("url") or magnet.get("magnet") or "").strip()
+            raw_title = str(magnet.get("title") or "").strip()
+            if not url or not raw_title or magnet.get("warning"):
+                continue
+            features = " ".join(str(x) for x in (magnet.get("features") or []))
+            combined = f"{movie_title} ({movie_year}) {raw_title} {features}".strip()
+            upper = f"{raw_title} {features}".upper()
+            if is_non_feature_media(raw_title) or is_disc_image_release(f"{raw_title} {features}"):
+                continue
+            if any(marker in upper or marker in raw_title for marker in ARCHIVE_MARKERS):
+                continue
+            key = _item_key("magnet", url)
+            if key in tried or key in seen:
+                continue
+            score = 50
+            if any(k in upper for k in ("4K", "2160P")):
+                score += 25
+            elif "1080P" in upper:
+                score += 15
+            if is_season_pack(combined):
+                score += 10
+            cand = {
+                "cloud_type": "seedhub",
+                "title": combined,
+                "url": url,
+                "score": score,
+                "source": "seedhub",
+            }
+            if not matches_subscription_candidate(
+                cand, sub_name=sub_name, sub_year=sub_year, media_type=media_type, season=season, require_hd=True
+            ):
+                continue
+            seen.add(key)
+            out.append(cand)
+    out.sort(key=lambda c: int(c.get("score") or 0), reverse=True)
+    return out
+
+
 def filter_pansou_subscription_candidates(
     grouped: Dict[str, List[Dict[str, Any]]],
     sub_name: str,
@@ -4796,7 +4918,48 @@ async def poll_mp_subscriptions_once(
                 except Exception as exc:
                     logger.debug("Public BT sub search skipped for %s: %s", name, exc)
 
-            # Tier 2: Strict PanSou fallback when pure sources found no match
+            # Tier 1 supplemental: SeedHub (via browser-solved session) when the pure RSS/PT sources found nothing.
+            if not candidates:
+                try:
+                    seed_search = await seedhub_client.search(name, year=year, limit=5)
+                    norm_name = _norm_text(name)
+                    matched_movies: List[Dict[str, Any]] = []
+                    for movie in seed_search.get("results") or []:
+                        movie_title = str(movie.get("full_title") or movie.get("title") or "")
+                        if norm_name and norm_name not in _norm_text(movie_title):
+                            continue
+                        movie_year = str(movie.get("year") or "").strip()
+                        if year.isdigit() and len(year) == 4 and movie_year != year:
+                            continue
+                        movie_kind = str(movie.get("media_type") or "")
+                        if mtype == "电视剧" and movie_kind == "电影":
+                            continue
+                        if mtype == "电影" and any(k in movie_kind for k in ("剧集", "动漫", "纪录片", "综艺")):
+                            continue
+                        matched_movies.append(movie)
+                    seed_details: List[Dict[str, Any]] = []
+                    for movie in matched_movies[:2]:
+                        try:
+                            seed_details.append(
+                                await seedhub_client.get_movie_links(
+                                    str(movie["movie_id"]), types="magnet", max_links_per_type=4
+                                )
+                            )
+                        except Exception as exc:
+                            logger.debug("SeedHub links skipped for %s: %s", name, exc)
+                    seed_candidates = filter_seedhub_subscription_candidates(
+                        seed_details,
+                        sub_name=name,
+                        sub_year=year,
+                        media_type=mtype,
+                        season=season,
+                        tried_set=tried_set,
+                    )
+                    candidates.extend(seed_candidates[:4])
+                except Exception as exc:
+                    logger.warning("SeedHub sub search skipped for %s: %s", name, exc)
+
+            # Tier 2: Strict PanSou fallback when pure sources + SeedHub found no match
             if not candidates and pansou_enabled:
                 try:
                     ps_types = ["115", "magnet", "quark"] if quark_enabled else ["115", "magnet"]
@@ -4827,9 +4990,10 @@ async def poll_mp_subscriptions_once(
                         "dmhy": 1,
                         "nyaa": 1,
                         "mikan": 2,
-                        "pansou_115": 3,
-                        "pansou_magnet": 4,
-                        "pansou_quark": 5,
+                        "seedhub": 3,
+                        "pansou_115": 4,
+                        "pansou_magnet": 5,
+                        "pansou_quark": 6,
                     }
                     if not is_anime
                     else {
@@ -4837,15 +5001,16 @@ async def poll_mp_subscriptions_once(
                         "dmhy": 0,
                         "nyaa": 1,
                         "jyhui": 2,
-                        "pansou_115": 3,
-                        "pansou_magnet": 4,
-                        "pansou_quark": 5,
+                        "seedhub": 3,
+                        "pansou_115": 4,
+                        "pansou_magnet": 5,
+                        "pansou_quark": 6,
                     }
                 )
                 candidates.sort(
                     key=lambda c: (
                         0 if (mtype == "电视剧" and (is_season_pack(c["title"]) or c.get("is_share_pack"))) else 1,
-                        tier_order.get(c["cloud_type"], 6),
+                        tier_order.get(c["cloud_type"], 7),
                         -int(c.get("score") or 0),
                     )
                 )
@@ -5133,7 +5298,7 @@ def _diagnose_pipeline(
         return (
             "subscribed_searching",
             f"🔍 已在 MoviePilot 订阅列表（{len(subs)} 条），等待自动搜源转存",
-            "后台每小时自动按 115分享 → 磁力 → 夸克 三级兜底拉片；也可直接让我现在搜片转存。",
+            "后台每小时先查极影会/蜜柑/DMHY/Nyaa 与 SeedHub 纯净源；未命中时再由 PanSou 严格校验兜底（115分享 → 磁力 → 夸克），也可直接让我现在搜片转存。",
         )
     return (
         "not_found",
@@ -5309,6 +5474,422 @@ async def check_media_pipeline(keyword: str) -> Dict[str, Any]:
     }
 
 
+_MEDIA_SOURCE_ALIASES = {
+    "tmdb": "themoviedb",
+    "themoviedb": "themoviedb",
+    "douban": "douban",
+    "bangumi": "bangumi",
+    "anilist": "anilist",
+    "imdb": "imdb",
+    "tvdb": "tvdb",
+}
+
+
+def _normalize_rank_media_type(raw: Any) -> str:
+    value = str(raw or "").strip().lower()
+    if value in ("电视剧", "剧集", "动漫", "动画", "tv", "series", "anime"):
+        return "电视剧"
+    return "电影"
+
+
+def _normalize_rank_media_source(raw: Any) -> str:
+    value = str(raw or "").strip().lower()
+    return _MEDIA_SOURCE_ALIASES.get(value, value)
+
+
+def _ranking_identity_keys(source: str, media_id: str) -> List[str]:
+    src = _normalize_rank_media_source(source)
+    mid = str(media_id or "").strip()
+    if not src or not mid:
+        return []
+    keys = [f"id:{src}:{mid}"]
+    if src == "themoviedb":
+        keys.append(f"tmdb:{mid}")
+    elif src == "douban":
+        keys.append(f"douban:{mid}")
+    elif src == "bangumi":
+        keys.append(f"bangumi:{mid}")
+    return keys
+
+
+def _ranking_base_key(title: str, media_type: str, year: str) -> str:
+    return f"title:{media_type}:{_norm_text(title)}:{str(year or '').strip()}"
+
+
+def _strip_ranking_season_suffix(title: str) -> str:
+    cleaned = re.sub(
+        r"(?i)\s*(?:第\s*[0-9一二三四五六七八九十]{1,3}\s*[季部]|S(?:EASON)?\s*0?\d{1,2}|Season\s*\d{1,2})\s*$",
+        "",
+        str(title or "").strip(),
+    ).strip()
+    return cleaned or str(title or "").strip()
+
+
+def _normalize_ranking_item(item: Any, source_name: str = "", source_label: str = "") -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    title = str(item.get("title") or item.get("name") or "").strip()
+    if not title:
+        return None
+    media_type = _normalize_rank_media_type(item.get("type") or item.get("media_type"))
+    year = str(item.get("year") or "").strip()
+    if not re.fullmatch(r"(?:19|20)\d{2}", year):
+        date_text = " ".join(
+            str(item.get(k) or "") for k in ("release_date", "first_air_date", "title_year", "premiere")
+        )
+        ym = YEAR_RE.search(date_text)
+        year = ym.group(1) if ym else ""
+    try:
+        season_num = int(item.get("season")) if item.get("season") not in (None, "") else 0
+    except (TypeError, ValueError):
+        season_num = 0
+    season = season_num if media_type == "电视剧" and season_num > 0 else None
+
+    source = ""
+    media_id = ""
+    raw_source = _normalize_rank_media_source(item.get("media_source"))
+    raw_media_id = str(item.get("media_id") or "").strip()
+    if raw_source and raw_media_id:
+        source, media_id = raw_source, raw_media_id
+    elif item.get("tmdb_id"):
+        source, media_id = "themoviedb", str(item["tmdb_id"])
+    elif item.get("douban_id"):
+        source, media_id = "douban", str(item["douban_id"])
+    elif item.get("bangumi_id"):
+        source, media_id = "bangumi", str(item["bangumi_id"])
+
+    id_keys: List[str] = []
+    if source and media_id:
+        id_keys.extend(_ranking_identity_keys(source, media_id))
+    if item.get("tmdb_id"):
+        id_keys.append(f"tmdb:{item['tmdb_id']}")
+    if item.get("douban_id"):
+        id_keys.append(f"douban:{item['douban_id']}")
+    if item.get("bangumi_id"):
+        id_keys.append(f"bangumi:{item['bangumi_id']}")
+    base = _ranking_base_key(title, media_type, year)
+    primary = id_keys[0] if id_keys else (f"{base}:s{season}" if season else base)
+    payload: Dict[str, Any] = {"name": title, "type": media_type}
+    if year:
+        payload["year"] = year
+    if season:
+        payload["season"] = season
+    if source and media_id:
+        payload["media_source"] = source
+        payload["media_id"] = media_id
+    return {
+        "title": title,
+        "year": year,
+        "type": media_type,
+        "season": season,
+        "source": source,
+        "media_id": media_id,
+        "id_keys": list(dict.fromkeys(id_keys)),
+        "base": base,
+        "primary": primary,
+        "ranking_source": source_name,
+        "ranking_label": source_label,
+        "payload": payload,
+    }
+
+
+def _build_ranking_known_index(
+    subscriptions: List[Dict[str, Any]], library_items: List[Dict[str, Any]]
+) -> Dict[str, set[str]]:
+    known: Dict[str, set[str]] = {
+        "ids": set(),
+        "titles": set(),
+        "seasons": set(),
+        "anysub": set(),
+        "lib_titles": set(),
+        "lib_series_titles": set(),
+    }
+    for sub in subscriptions or []:
+        if not isinstance(sub, dict):
+            continue
+        name = str(sub.get("name") or sub.get("title") or "").strip()
+        if not name:
+            continue
+        year = str(sub.get("year") or "").strip()
+        media_type = _normalize_rank_media_type(sub.get("type"))
+        base = _ranking_base_key(name, media_type, year)
+        known["titles"].add(base)
+        source = _normalize_rank_media_source(sub.get("media_source"))
+        media_id = str(sub.get("media_id") or "").strip()
+        if source and media_id:
+            known["ids"].update(_ranking_identity_keys(source, media_id))
+        for field, label in (("tmdb_id", "tmdb"), ("douban_id", "douban"), ("bangumi_id", "bangumi")):
+            if sub.get(field):
+                known["ids"].add(f"{label}:{sub[field]}")
+        if media_type == "电视剧":
+            try:
+                season_num = int(sub.get("season")) if sub.get("season") not in (None, "") else 0
+            except (TypeError, ValueError):
+                season_num = 0
+            if season_num > 0:
+                known["seasons"].add(f"{base}:s{season_num}")
+            else:
+                known["anysub"].add(base)
+
+    for item in library_items or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or item.get("OriginalTitle") or "").strip()
+        if not name:
+            continue
+        media_type = "电视剧" if str(item.get("Type") or "").lower() == "series" else "电影"
+        year = str(item.get("ProductionYear") or "").strip()
+        base = _ranking_base_key(name, media_type, year)
+        known["lib_titles"].add(base)
+        known["titles"].add(base)
+        if media_type == "电视剧":
+            known["lib_series_titles"].add(_norm_text(_strip_ranking_season_suffix(name)))
+        providers = item.get("ProviderIds") or {}
+        if isinstance(providers, dict):
+            for provider, value in providers.items():
+                if not value:
+                    continue
+                label = str(provider).strip().lower()
+                if label in ("tmdb", "themoviedb"):
+                    label = "tmdb"
+                elif label == "douban":
+                    label = "douban"
+                elif label == "bangumi":
+                    label = "bangumi"
+                known["ids"].add(f"{label}:{str(value).strip()}")
+    return known
+
+
+def _ranking_is_known(normalized: Dict[str, Any], known: Dict[str, set[str]]) -> bool:
+    if any(key in known["ids"] for key in normalized.get("id_keys") or []):
+        return True
+    base = normalized["base"]
+    if base in known["lib_titles"]:
+        return True
+    if normalized["type"] == "电影":
+        return base in known["titles"]
+    if _norm_text(_strip_ranking_season_suffix(normalized["title"])) in known["lib_series_titles"]:
+        return True
+    season = normalized.get("season")
+    if season:
+        return f"{base}:s{season}" in known["seasons"] or base in known["anysub"]
+    return base in known["titles"]
+
+
+def _mark_ranking_known(normalized: Dict[str, Any], known: Dict[str, set[str]]) -> None:
+    known["ids"].update(normalized.get("id_keys") or [])
+    known["titles"].add(normalized["base"])
+    if normalized["type"] == "电视剧":
+        if normalized.get("season"):
+            known["seasons"].add(f"{normalized['base']}:s{normalized['season']}")
+        else:
+            known["anysub"].add(normalized["base"])
+
+
+async def rank_sync_once(dry_run: bool = False, retry_failed: bool = False) -> Dict[str, Any]:
+    """Daily ranking-driven import: initial bulk creates subscriptions, later cycles only fill missing entries."""
+    async with rank_sync_lock:
+        if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
+            return {
+                "ok": False,
+                "error": "缺少 MoviePilot 凭据（MP_API_TOKEN/MP_USERNAME/MP_PASSWORD）",
+                "dry_run": dry_run,
+            }
+        state = _load_json(RANK_SYNC_STATE_FILE, {})
+        if not isinstance(state, dict):
+            state = {}
+        seen = dict(state.get("seen") or {}) if isinstance(state.get("seen"), dict) else {}
+        initialized = bool(state.get("initialized"))
+        mode = "incremental" if initialized else "initial"
+        limit = RANK_SYNC_DAILY_LIMIT if initialized else RANK_SYNC_INITIAL_LIMIT
+        errors: List[str] = []
+        source_counts: Dict[str, int] = {}
+        normalized_items: List[Dict[str, Any]] = []
+
+        for source_name, source_label, _kind in RANK_SYNC_SOURCES:
+            params: Dict[str, Any] = {"page": 1}
+            if source_name != "tmdb_trending":
+                params["count"] = RANK_SYNC_SOURCE_COUNT
+            try:
+                rows = await mp_client.get_ranking(source_name, params=params)
+                source_counts[source_name] = len(rows)
+                for row in rows:
+                    normalized = _normalize_ranking_item(row, source_name, source_label)
+                    if normalized:
+                        normalized_items.append(normalized)
+            except Exception as exc:
+                source_counts[source_name] = 0
+                errors.append(f"{source_name}: {exc}")
+                logger.warning("Ranking source %s failed: %s", source_name, exc)
+
+        unique: Dict[str, Dict[str, Any]] = {}
+        for item in normalized_items:
+            unique.setdefault(item["primary"], item)
+        candidates = list(unique.values())
+
+        # Without the current subscription list we cannot safely dedupe; abort instead of creating duplicates.
+        try:
+            subscriptions = await mp_client.list_subscribes()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"读取 MoviePilot 订阅列表失败：{exc}",
+                "dry_run": dry_run,
+                "mode": mode,
+                "sources": source_counts,
+                "errors": errors + [str(exc)],
+            }
+        try:
+            library_items = await emby_client.list_library_items()
+        except Exception as exc:
+            if EMBY_API_KEY:
+                return {
+                    "ok": False,
+                    "error": f"读取 Emby 媒体库失败，已中止以避免重复订阅：{exc}",
+                    "dry_run": dry_run,
+                    "mode": mode,
+                    "sources": source_counts,
+                    "errors": errors + [str(exc)],
+                }
+            library_items = []
+            errors.append(f"emby_library: {exc}")
+            logger.warning("Ranking sync Emby library dedupe failed: %s", exc)
+
+        known = _build_ranking_known_index(subscriptions, library_items)
+        now_ts = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        processed = 0
+        created = 0
+        existing = 0
+        failed = 0
+        skipped_known = 0
+        deferred = 0
+        samples: List[Dict[str, Any]] = []
+
+        def record_seen(normalized: Dict[str, Any], status: str, error: str = "") -> None:
+            key = normalized["primary"]
+            prev = seen.get(key) if isinstance(seen.get(key), dict) else {}
+            seen[key] = {
+                "title": normalized["title"],
+                "year": normalized["year"],
+                "type": normalized["type"],
+                "season": normalized.get("season"),
+                "source": normalized.get("ranking_source") or normalized.get("source") or "",
+                "status": status,
+                "error": error[:300],
+                "first_seen": prev.get("first_seen") or now_iso,
+                "last_seen": now_iso,
+                "last_attempt_ts": now_ts,
+            }
+
+        for item in candidates:
+            if _ranking_is_known(item, known):
+                skipped_known += 1
+                continue
+            prev = seen.get(item["primary"])
+            if isinstance(prev, dict):
+                prev_status = str(prev.get("status") or "")
+                if prev_status in ("subscribed", "existing"):
+                    skipped_known += 1
+                    continue
+                if (
+                    prev_status == "failed"
+                    and not retry_failed
+                    and (now_ts - float(prev.get("last_attempt_ts") or 0)) < 7 * 86400
+                ):
+                    skipped_known += 1
+                    continue
+            if processed >= limit:
+                deferred += 1
+                continue
+            processed += 1
+            if dry_run:
+                if len(samples) < 30:
+                    samples.append(
+                        {
+                            "title": item["title"],
+                            "year": item["year"],
+                            "type": item["type"],
+                            "season": item.get("season"),
+                            "source": item.get("ranking_source"),
+                            "key": item["primary"],
+                        }
+                    )
+                continue
+
+            try:
+                res = await mp_client.create_subscribe(item["payload"])
+                data = res.get("data") if isinstance(res, dict) else None
+                ok = bool(res.get("success")) or str(res.get("code")) == "0" or bool(
+                    isinstance(data, dict) and data.get("id")
+                )
+                msg = str((res or {}).get("message") or (res or {}).get("msg") or "")
+                if ok:
+                    created += 1
+                    record_seen(item, "subscribed")
+                    if len(samples) < 30:
+                        samples.append({"title": item["title"], "year": item["year"], "type": item["type"]})
+                    _mark_ranking_known(item, known)
+                elif any(k in msg.lower() or k in msg for k in ("已订阅", "已存在", "已经订阅", "exist", "duplicate")):
+                    existing += 1
+                    record_seen(item, "existing", msg)
+                    _mark_ranking_known(item, known)
+                else:
+                    failed += 1
+                    record_seen(item, "failed", msg or str(res))
+            except Exception as exc:
+                failed += 1
+                record_seen(item, "failed", str(exc))
+                logger.warning("Ranking subscribe failed for %s: %s", item["title"], exc)
+
+        summary = {
+            "ok": True,
+            "mode": mode,
+            "dry_run": dry_run,
+            "limit": limit,
+            "fetched": sum(source_counts.values()),
+            "unique": len(candidates),
+            "processed": processed,
+            "created": created,
+            "existing": existing,
+            "failed": failed,
+            "already_known": skipped_known,
+            "deferred": deferred,
+            "sources": source_counts,
+            "samples": samples,
+            "errors": errors,
+        }
+        if not dry_run:
+            state["initialized"] = initialized or bool(candidates)
+            state["cycles"] = int(state.get("cycles") or 0) + 1
+            state["last_run"] = now_iso
+            state["seen"] = dict(list(seen.items())[-5000:])
+            state["last_summary"] = {k: v for k, v in summary.items() if k not in ("samples", "errors")}
+            state["last_summary"]["errors"] = errors[:10]
+            _save_json(RANK_SYNC_STATE_FILE, state)
+            if created:
+                logger.info(
+                    "Ranking sync (%s) created=%s existing=%s failed=%s deferred=%s",
+                    mode, created, existing, failed, deferred,
+                )
+                await send_telegram_alert(
+                    f"📈 榜单驱动入库：新增订阅 {created} 条"
+                    f"（{mode}，已有 {existing}，失败 {failed}，待后续 {deferred}）"
+                )
+        return summary
+
+
+async def _rank_sync_loop() -> None:
+    await asyncio.sleep(RANK_SYNC_START_DELAY_SECONDS)
+    while True:
+        if RANK_SYNC_ENABLED:
+            try:
+                await rank_sync_once()
+            except Exception as exc:
+                logger.exception("Ranking sync loop error: %s", exc)
+        await asyncio.sleep(RANK_SYNC_POLL_MINUTES * 60)
+
+
 async def _notify_new_transfer_failures() -> int:
     """Check latest MoviePilot transfer history and alert Telegram once per new failure."""
     if not (MP_API_TOKEN and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
@@ -5427,6 +6008,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_pending_organize_loop()),
         asyncio.create_task(_quark_strm_loop()),
         asyncio.create_task(_subtitle_sync_loop()),
+        asyncio.create_task(_rank_sync_loop()),
     ]
     try:
         yield
@@ -5637,7 +6219,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "manage_mp_subscriptions",
-        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台优先从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa）自动拉取单文件高清磁力（避开 BDMV/ISO 原盘）到 115 离线入库；纯净源无命中时自动启用 PanSou 严格校验兜底（剔除压缩包/预告/低分杂项，优先 115 分享/磁力，夸克分享必须先验活确认纯视频再转存并同步 STRM）。",
+        "description": "接管 MoviePilot 原生订阅列表（点爱心与胖虎订阅中心）：后台优先从纯净高质量源（极影会 + 蜜柑计划 + 动漫花园 + Nyaa）自动拉取单文件高清磁力（避开 BDMV/ISO 原盘）到 115 离线入库；以上纯净源均无命中时，先用浏览器会话直查 SeedHub 并解析磁力补充到 115 离线；仍未命中时自动启用 PanSou 严格校验兜底（剔除压缩包/预告/低分杂项，优先 115 分享/磁力，夸克分享必须先验活确认纯视频再转存并同步 STRM）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -5748,6 +6330,17 @@ TOOLS: List[Dict[str, Any]] = [
                 "max_items": {"type": "integer", "description": "本次最多处理条数（1-120，默认 40）", "default": 40},
                 "force": {"type": "boolean", "description": "是否强制重新下载覆盖，默认 false", "default": False},
             },
+        },
+    },
+    {
+        "name": "manage_ranking_sync",
+        "description": "榜单驱动自动订阅：每天从 MoviePilot 的豆瓣热门电影/热门电视剧/国产剧周榜/全球剧集周榜/动画剧集/正在热映/TMDB趋势等榜单读取条目，自动去重 MoviePilot 已有订阅和 Emby 已入库媒体，并创建缺失订阅。首次启用按较大额度批量补录，之后只增量补齐榜单上的新条目。status=查状态，dry_run=预演不创建，run_now=立即执行一轮（并重试此前失败的条目）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "dry_run", "run_now"], "description": "操作类型"},
+            },
+            "required": ["action"],
         },
     },
 ]
@@ -5984,6 +6577,7 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
                 "poll_interval_minutes": MP_SUB_POLL_MINUTES,
                 "max_per_cycle": MP_SUB_MAX_PER_CYCLE,
                 "pansou_fallback_enabled": bool(MP_SUB_PANSOU_FALLBACK and PANSOU_USERNAME and PANSOU_PASSWORD),
+                "seedhub_browser_configured": bool(SEEDHUB_BROWSER_URL),
                 "quark_fallback_enabled": bool(_read_quark_cookie()),
                 "last_run": state.get("last_run"),
                 "last_summary": state.get("last_summary", []),
@@ -6096,6 +6690,34 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         force = bool(args.get("force", False))
         return await sync_external_subtitles_once(keyword=keyword, max_items=max_items, force=force)
 
+    if name == "manage_ranking_sync":
+        action = str(args.get("action") or "status").strip()
+        if action == "status":
+            state = _load_json(RANK_SYNC_STATE_FILE, {})
+            if not isinstance(state, dict):
+                state = {}
+            seen = state.get("seen") if isinstance(state.get("seen"), dict) else {}
+            return {
+                "enabled": bool(RANK_SYNC_ENABLED),
+                "poll_minutes": RANK_SYNC_POLL_MINUTES,
+                "start_delay_seconds": RANK_SYNC_START_DELAY_SECONDS,
+                "initial_limit": RANK_SYNC_INITIAL_LIMIT,
+                "daily_limit": RANK_SYNC_DAILY_LIMIT,
+                "source_count": RANK_SYNC_SOURCE_COUNT,
+                "sources": [name for name, _label, _kind in RANK_SYNC_SOURCES],
+                "initialized": bool(state.get("initialized")),
+                "cycles": int(state.get("cycles") or 0),
+                "last_run": state.get("last_run"),
+                "last_summary": state.get("last_summary") or {},
+                "tracked_seen": len(seen),
+                "failed_in_state": sum(1 for row in seen.values() if isinstance(row, dict) and row.get("status") == "failed"),
+            }
+        if action == "dry_run":
+            return await rank_sync_once(dry_run=True)
+        if action == "run_now":
+            return await rank_sync_once(dry_run=False, retry_failed=True)
+        raise ValueError(f"不支持的 action: {action}")
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -6166,6 +6788,9 @@ async def health() -> Dict[str, Any]:
     subs = _load_json(SUBS_FILE, {})
     mp_state = _load_json(MP_SUB_STATE_FILE, {"subs": {}, "last_run": None})
     sub_state = _load_json(SUBTITLE_STATE_FILE, {"done": {}, "last_run": None})
+    rank_state = _load_json(RANK_SYNC_STATE_FILE, {})
+    if not isinstance(rank_state, dict):
+        rank_state = {}
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -6184,6 +6809,10 @@ async def health() -> Dict[str, Any]:
         "quark_min_mb": QUARK_STRM_MIN_BYTES // (1024 * 1024),
         "mikan_subscriptions": len(subs),
         "mp_sub_last_run": mp_state.get("last_run"),
+        "rank_sync_enabled": bool(RANK_SYNC_ENABLED),
+        "rank_sync_initialized": bool(rank_state.get("initialized")),
+        "rank_sync_last_run": rank_state.get("last_run"),
+        "rank_sync_last_summary": rank_state.get("last_summary") or {},
     }
 
 

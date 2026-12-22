@@ -806,6 +806,257 @@ def test_pansou_subscription_fallback():
             mod.openlist_client.sync_quark_strm = orig_sync
 
 
+def test_seedhub_subscription_poll_integration():
+    import asyncio
+    import tempfile
+
+    clean_url = "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc"
+    details = [
+        {
+            "title": "测试电影 Test Movie",
+            "year": "2024",
+            "magnets": [
+                {
+                    "title": "Test.Movie.2024.BDMV.2160p",
+                    "features": ["4K"],
+                    "url": "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd",
+                    "warning": "疑似蓝光原盘/BDMV/ISO",
+                },
+                {
+                    "title": "Test.Movie.2024.2160p.WEB-DL",
+                    "features": ["4K", "杜比视界"],
+                    "url": clean_url,
+                },
+            ],
+        }
+    ]
+    candidates = mod.filter_seedhub_subscription_candidates(
+        details, sub_name="测试电影", sub_year="2024", media_type="电影"
+    )
+    assert len(candidates) == 1
+    assert candidates[0]["cloud_type"] == "seedhub"
+    assert candidates[0]["url"] == clean_url
+    assert "测试电影 Test Movie (2024)" in candidates[0]["title"]
+
+    with tempfile.TemporaryDirectory() as td:
+        orig_state_file = mod.MP_SUB_STATE_FILE
+        orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_ps_u, orig_ps_p = mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD
+        orig_jy_u, orig_jy_p = mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD
+        orig_list_subs = mod.mp_client.list_subscribes
+        orig_offline = mod.mp_client.add_offline_tasks
+        orig_transfer_115 = mod.mp_client.transfer_115_share
+        orig_ps_search = mod.pansou_client.search_types
+        orig_seed_search = mod.seedhub_client.search
+        orig_seed_links = mod.seedhub_client.get_movie_links
+        orig_sleep = mod.asyncio.sleep
+
+        offline_calls = []
+        pansou_calls = []
+        seed_state = {"with_movie": True}
+        try:
+            mod.MP_SUB_STATE_FILE = Path(td) / "mp_sub_state.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = "pu", "pp"
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = "", ""
+
+            async def fake_subs():
+                return [{"id": 88, "name": "测试电影", "year": "2024", "type": "电影", "state": "R"}]
+
+            async def fake_offline(links, save_path=""):
+                offline_calls.append((list(links), save_path))
+                return {"code": 0, "msg": "ok"}
+
+            async def fake_transfer_115(url, pan_path=""):
+                return {"code": 0, "msg": "ok"}
+
+            async def fake_ps_search(keyword, cloud_types=None, **kwargs):
+                pansou_calls.append(keyword)
+                return {
+                    "115": [
+                        {
+                            "url": "https://115cdn.com/s/fallback?password=1111",
+                            "title": "测试电影 (2024) 4K WEB-DL",
+                            "score": 70,
+                        }
+                    ],
+                    "magnet": [],
+                    "quark": [],
+                }
+
+            async def fake_seed_search(keyword, year="", limit=10):
+                if not seed_state["with_movie"]:
+                    return {"results": []}
+                return {
+                    "results": [
+                        {
+                            "movie_id": "29",
+                            "title": "测试电影",
+                            "full_title": "测试电影 Test Movie",
+                            "year": "2024",
+                            "media_type": "电影",
+                        }
+                    ]
+                }
+
+            async def fake_seed_links(movie_id, **kwargs):
+                assert movie_id == "29"
+                return details[0]
+
+            async def no_sleep(_seconds):
+                return None
+
+            mod.mp_client.list_subscribes = fake_subs
+            mod.mp_client.add_offline_tasks = fake_offline
+            mod.mp_client.transfer_115_share = fake_transfer_115
+            mod.pansou_client.search_types = fake_ps_search
+            mod.seedhub_client.search = fake_seed_search
+            mod.seedhub_client.get_movie_links = fake_seed_links
+            mod.asyncio.sleep = no_sleep
+
+            # SeedHub 命中：直接 115 离线，不调用 PanSou。
+            res = asyncio.run(mod.poll_mp_subscriptions_once(target_sub_id=88, dry_run=False))
+            assert res["fulfilled"] == 1
+            assert res["details"][0]["status"] == "offline_movie_seedhub"
+            assert offline_calls == [([clean_url], mod.DEFAULT_SAVE_PATH)]
+            assert pansou_calls == []
+
+            # SeedHub 无结果：继续落到 PanSou 严格兜底并转存 115 分享。
+            mod.MP_SUB_STATE_FILE.unlink()
+            seed_state["with_movie"] = False
+            res2 = asyncio.run(mod.poll_mp_subscriptions_once(target_sub_id=88, dry_run=False))
+            assert res2["fulfilled"] == 1
+            assert res2["details"][0]["status"] == "transfer_115_movie"
+            assert pansou_calls == ["测试电影"]
+            assert len(offline_calls) == 1
+        finally:
+            mod.MP_SUB_STATE_FILE = orig_state_file
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
+            mod.PANSOU_USERNAME, mod.PANSOU_PASSWORD = orig_ps_u, orig_ps_p
+            mod.JYHUI_USERNAME, mod.JYHUI_PASSWORD = orig_jy_u, orig_jy_p
+            mod.mp_client.list_subscribes = orig_list_subs
+            mod.mp_client.add_offline_tasks = orig_offline
+            mod.mp_client.transfer_115_share = orig_transfer_115
+            mod.pansou_client.search_types = orig_ps_search
+            mod.seedhub_client.search = orig_seed_search
+            mod.seedhub_client.get_movie_links = orig_seed_links
+            mod.asyncio.sleep = orig_sleep
+
+
+def test_ranking_sync_initial_bulk_and_incremental_dedupe():
+    import asyncio
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        orig_state_file = mod.RANK_SYNC_STATE_FILE
+        orig_mp_tok, orig_mp_u, orig_mp_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_initial, orig_daily = mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT
+        orig_get_ranking = mod.mp_client.get_ranking
+        orig_list_subs = mod.mp_client.list_subscribes
+        orig_create_sub = mod.mp_client.create_subscribe
+        orig_emby_list = mod.emby_client.list_library_items
+        orig_emby_key = mod.EMBY_API_KEY
+
+        subscriptions = [
+            {
+                "name": "已订阅电影",
+                "year": "2022",
+                "type": "电影",
+                "media_source": "douban",
+                "media_id": "100",
+            }
+        ]
+        created = []
+        library = [
+            {"Name": "已入库电影", "ProductionYear": "2023", "Type": "Movie", "ProviderIds": {"Tmdb": "200"}},
+            {"Name": "已有剧", "ProductionYear": "2021", "Type": "Series", "ProviderIds": {}},
+        ]
+        rankings = {
+            "douban_movie_hot": [
+                {"title": "已订阅电影", "year": "2022", "type": "电影", "media_source": "douban", "media_id": "100"},
+                {"title": "已入库电影", "year": "2023", "type": "电影", "tmdb_id": 200},
+                {"title": "新片一", "year": "2024", "type": "电影", "media_source": "themoviedb", "media_id": "301"},
+                {"title": "新片二", "year": "2024", "type": "电影", "douban_id": "302"},
+            ],
+            "douban_tv_hot": [
+                {"title": "已有剧 第2季", "year": "2025", "type": "电视剧", "season": 2},
+                {
+                    "title": "新剧一",
+                    "year": "2025",
+                    "type": "电视剧",
+                    "season": 1,
+                    "media_source": "themoviedb",
+                    "media_id": "401",
+                },
+                {"title": "新剧二", "year": "2025", "type": "电视剧", "season": 2, "douban_id": "402"},
+            ],
+        }
+
+        async def fake_get_ranking(name, params=None):
+            return list(rankings.get(name) or [])
+
+        async def fake_list_subs():
+            return list(subscriptions)
+
+        async def fake_create_sub(payload):
+            created.append(dict(payload))
+            subscriptions.append(dict(payload))
+            return {"success": True, "message": "ok", "data": {"id": len(subscriptions)}}
+
+        async def fake_emby_list(limit=5000):
+            return list(library)
+
+        try:
+            mod.RANK_SYNC_STATE_FILE = Path(td) / "ranking_sync_state.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT = 2, 1
+            mod.EMBY_API_KEY = "emby-key"
+            mod.mp_client.get_ranking = fake_get_ranking
+            mod.mp_client.list_subscribes = fake_list_subs
+            mod.mp_client.create_subscribe = fake_create_sub
+            mod.emby_client.list_library_items = fake_emby_list
+
+            # dry-run 不创建订阅、不写状态文件，只按首次额度预演
+            preview = asyncio.run(mod.rank_sync_once(dry_run=True))
+            assert preview["ok"] is True and preview["mode"] == "initial"
+            assert preview["processed"] == 2 and preview["created"] == 0
+            assert preview["already_known"] == 3 and preview["deferred"] == 2
+            assert created == [] and not mod.RANK_SYNC_STATE_FILE.exists()
+
+            # 首次批量：跳过已有订阅和 Emby 已入库条目，按 INITIAL_LIMIT=2 创建两条新订阅
+            first = asyncio.run(mod.rank_sync_once())
+            assert first["mode"] == "initial" and first["created"] == 2 and first["deferred"] == 2
+            assert first["already_known"] == 3
+            assert [p["name"] for p in created] == ["新片一", "新片二"]
+            assert created[0]["media_source"] == "themoviedb" and created[0]["media_id"] == "301"
+            assert created[1]["media_source"] == "douban" and created[1]["media_id"] == "302"
+            state = mod._load_json(mod.RANK_SYNC_STATE_FILE, {})
+            assert state["initialized"] is True
+            assert state["last_summary"]["created"] == 2
+
+            # 第二次已是增量模式：已成功的两条被跳过，按 DAILY_LIMIT=1 只创建一条新剧订阅
+            second = asyncio.run(mod.rank_sync_once())
+            assert second["mode"] == "incremental" and second["created"] == 1 and second["deferred"] == 1
+            assert created[-1]["name"] == "新剧一"
+            assert created[-1]["season"] == 1 and created[-1]["type"] == "电视剧"
+            assert created[-1]["media_source"] == "themoviedb" and created[-1]["media_id"] == "401"
+            assert len(created) == 3
+
+            # 手动 run_now 使用 retry_failed 语义不影响本轮去重
+            third = asyncio.run(mod.rank_sync_once(retry_failed=True))
+            assert third["mode"] == "incremental" and third["created"] == 1
+            assert created[-1]["name"] == "新剧二" and created[-1]["season"] == 2
+        finally:
+            mod.RANK_SYNC_STATE_FILE = orig_state_file
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_mp_tok, orig_mp_u, orig_mp_p
+            mod.RANK_SYNC_INITIAL_LIMIT, mod.RANK_SYNC_DAILY_LIMIT = orig_initial, orig_daily
+            mod.EMBY_API_KEY = orig_emby_key
+            mod.mp_client.get_ranking = orig_get_ranking
+            mod.mp_client.list_subscribes = orig_list_subs
+            mod.mp_client.create_subscribe = orig_create_sub
+            mod.emby_client.list_library_items = orig_emby_list
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -824,4 +1075,6 @@ if __name__ == "__main__":
     test_115_browse_organize_and_episode_normalizer()
     test_quark_episode_inspect_and_selective_transfer()
     test_pansou_subscription_fallback()
+    test_seedhub_subscription_poll_integration()
+    test_ranking_sync_initial_bulk_and_incremental_dedupe()
     print("ALL_MCP_TESTS_OK")

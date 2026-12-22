@@ -179,6 +179,8 @@ sudo docker compose --project-directory media --env-file media/.env -p media log
 
 `media-mcp` 新增 `search_seedhub` 工具，把 [SeedHub](https://www.seedhub.cc/) 加入常规影视资源搜索的补充来源，可查磁力、夸克、百度、UC、迅雷、阿里网盘分享。
 
+`poll_mp_subscriptions_once` 也已接入 SeedHub 作为第一优先级补充源：仅当极影会 / 蜜柑 / DMHY / Nyaa 均无候选时，按片名、年份和类型严格匹配 SeedHub 搜索结果，最多解析 2 部影片的磁力（剔除 `warning` 蓝光原盘、压缩包、非正片和低画质项）并提交 115 离线；SeedHub 也未命中或验证失败时，才继续进入 PanSou 严格兜底。
+
 1. **自动处理 Cloudflare 验证**：SeedHub 全站有 Cloudflare 人机验证。`docker-compose.yml` 新增了内网专用容器 `seedhub-browser`（`selenium/standalone-chrome` + Xvfb，无公网端口），只在需要刷新会话时启动一次 Chrome，自动在弹出的验证框上点一次，随后把 `cf_clearance` Cookie 缓存到 `/opt/media/mcp/seedhub_session.json`，后续搜索/详情/链接解析全部走 `media-mcp` 的普通 HTTP 请求，不再占用浏览器。
 2. **资源容器资源上限**：`seedhub-browser` 默认 `mem_limit: 768m`、`cpus: 1`；如果服务器内存紧张，可在 `media/docker-compose.yml` 调整，或停掉该服务（SeedHub 搜索会返回明确的验证失败提示，其他源不受影响）。首次或 `cf_clearance` 过期后的搜索需要通过 Turnstile 验证，可能需要 20-50 秒；同一次会话内后续搜索会直接复用 Cookie。
 3. **AI 使用方式**：在 MoviePilot 智能助手中，常规找片时会让 AI 同时调用 `search_jyhui` / `search_mikan_anime` / `search_public_bt` 和 `search_seedhub`。`search_seedhub` 默认先搜索影片列表，再对第 1 条结果解析磁力和夸克链接（`detail_limit`、`max_links_per_type` 可调）；也可以在拿到 `movie_id` 后单独传 `movie_id` 跳过搜索。
@@ -198,3 +200,30 @@ sudo docker compose --project-directory media --env-file media/.env -p media log
    sudo docker compose --project-directory media --env-file media/.env -p media up -d
    curl -s http://127.0.0.1:8089/health | jq .seedhub_browser_configured
    ```
+
+---
+
+## 9. 榜单驱动自动订阅（`ranking_sync`）
+
+从 v2.8.0 起，`media-mcp` 除了处理已有订阅，还支持每日从 MoviePilot 的榜单接口自动发现新片并创建订阅：
+
+- 榜单来源：豆瓣热门电影、豆瓣热门电视剧、豆瓣国产剧周榜、豆瓣全球剧集周榜、豆瓣动画剧集、豆瓣正在热映、TMDB 流行趋势（通过 MoviePilot `/api/v1/recommend/*` 获取，使用现有 `MP_API_TOKEN`）。
+- 去重规则：同时核对 MoviePilot 已有订阅（媒体身份与片名/年份/季号）和 Emby 已入库的电影/剧集，只给榜单上尚未订阅、尚未入库的条目创建订阅。
+- 首次批量：首次运行（`ranking_sync_state.json` 未初始化）按 `RANK_SYNC_INITIAL_LIMIT` 批量补录，默认 **300** 条，适合刚开始把主榜单一次录全。
+- 后续增量：初始化完成后每天只增量检查新上榜/此前未录入的条目，每轮上限 `RANK_SYNC_DAILY_LIMIT`，默认 **100** 条；已订阅、已入库、处理成功的条目不会重复创建，失败条目默认 7 天后重试。
+- 自动补片：榜单任务只负责创建 MoviePilot 订阅；具体资源仍由 `poll_mp_subscriptions_once` 按“极影会/蜜柑/DMHY/Nyaa → SeedHub → PanSou 严格兜底”找片并提交 115 离线/转存。
+- 手动操作：MCP 工具 `manage_ranking_sync(action="status"|"dry_run"|"run_now")`，`dry_run` 只预演不创建，`run_now` 立即执行并重试此前失败条目。
+- 吞吐配置：`MP_SUB_POLL_MINUTES=15`、`MP_SUB_MAX_PER_CYCLE=20`（自动补片从原来的 60 分钟/5 个提升），首次 300 条订阅会由后续多轮巡检逐渐消化，不会一次性全部提交到 115。
+
+相关环境变量：
+
+```dotenv
+RANK_SYNC_ENABLED=true
+RANK_SYNC_POLL_MINUTES=1440
+RANK_SYNC_START_DELAY_SECONDS=120
+RANK_SYNC_INITIAL_LIMIT=300
+RANK_SYNC_DAILY_LIMIT=100
+RANK_SYNC_SOURCE_COUNT=50
+```
+
+状态文件保存在 `/opt/media/mcp/ranking_sync_state.json`，可用 `curl -s http://127.0.0.1:8089/health | jq '.rank_sync_enabled,.rank_sync_initialized,.rank_sync_last_run'` 检查运行状态。
