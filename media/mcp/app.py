@@ -38,7 +38,7 @@ SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 RANK_SYNC_STATE_FILE = DATA_DIR / "ranking_sync_state.json"
 PENDING_CLEANUP_STATE_FILE = DATA_DIR / "pending_cleanup_state.json"
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -383,19 +383,147 @@ def resolve_quark_category(category: str, media_type: str = "电影") -> Tuple[s
     return "外语电影", "movies/外语电影"
 
 
-def infer_category_from_mp_sub(sub: Dict[str, Any]) -> str:
-    """Infer a sensible Quark /媒体库/<category> folder from a MoviePilot subscription record."""
-    mtype = str(sub.get("type") or "电影").strip()
-    name = str(sub.get("name") or "")
+CN_COUNTRY_CODES = {"CN", "HK", "TW", "CHN", "HKG", "TWN", "中国", "中国大陆", "中国香港", "中国台湾"}
+JP_COUNTRY_CODES = {"JP", "JPN", "日本"}
+ASIAN_COUNTRY_CODES = {"JP", "KR", "TH", "SG", "MY", "VN", "PH", "ID", "IN", "JPN", "KOR", "THA", "SGP", "日本", "韩国", "泰国", "新加坡"}
+WESTERN_COUNTRY_CODES = {"US", "GB", "UK", "CA", "AU", "NZ", "FR", "DE", "ES", "IT", "SE", "NO", "DK", "NL", "BE", "IE", "CH", "AT", "PL", "RU", "BR", "MX", "USA", "GBR"}
+QUARK_WRAPPER_DIR_RE = re.compile(
+    r"(?i)^(?:"
+    r"(?:国语|日语|粤语|英语|原声|中字|双语|简繁|高清|蓝光|未删减|纯净|高码|修复)(?:版|配音)?|"
+    r"(?:4K|2160P|1080P|720P|HDR\d*|DV|SDR|HEVC|H\.?265|H\.?264|60FPS|WEB-?DL|BDRIP|REMUX|HQ|高码率|杜比视界)(?:[\s._\-]*(?:4K|2160P|1080P|HDR\d*|DV|SDR|60FPS|高码率|杜比视界|HEVC|10BIT|AAC|国语|中字))*|"
+    r"[\[【][^\]】]{1,32}[\]】].*"
+    r")$"
+)
+
+
+def _extract_meta_signals(sub: Dict[str, Any], media_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Extract country, language, genre, and original title signals from MP subscription + TMDB media_info."""
+    countries: set[str] = set()
+    langs: set[str] = set()
+    genre_ids: set[int] = set()
+    genre_names: set[str] = set()
+    orig_titles: List[str] = []
+
+    for src in (sub or {}, media_info or {}):
+        if not isinstance(src, dict):
+            continue
+        for k in ("origin_country", "production_countries", "countries", "country"):
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                for part in re.split(r"[,，/\s]+", v.strip()):
+                    if part:
+                        countries.add(part.upper() if part.isascii() else part)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str) and item.strip():
+                        countries.add(item.upper() if item.isascii() else item.strip())
+                    elif isinstance(item, dict):
+                        for ck in ("iso_3166_1", "name", "code"):
+                            cv = str(item.get(ck) or "").strip()
+                            if cv:
+                                countries.add(cv.upper() if cv.isascii() else cv)
+        ol = str(src.get("original_language") or src.get("language") or "").strip().lower()
+        if ol:
+            langs.add(ol)
+        for gid in (src.get("genre_ids") or []):
+            try:
+                genre_ids.add(int(gid))
+            except Exception:
+                pass
+        for g in (src.get("genres") or []):
+            if isinstance(g, dict):
+                if g.get("id") is not None:
+                    try:
+                        genre_ids.add(int(g["id"]))
+                    except Exception:
+                        pass
+                gn = str(g.get("name") or "").strip()
+                if gn:
+                    genre_names.add(gn.lower())
+            elif isinstance(g, str) and g.strip():
+                genre_names.add(g.strip().lower())
+        for tk in ("original_title", "original_name", "en_title"):
+            tv = str(src.get(tk) or "").strip()
+            if tv:
+                orig_titles.append(tv)
+
+    return {
+        "countries": countries,
+        "langs": langs,
+        "genre_ids": genre_ids,
+        "genre_names": genre_names,
+        "orig_titles": orig_titles,
+    }
+
+
+def infer_category_from_mp_sub(sub: Dict[str, Any], media_info: Optional[Dict[str, Any]] = None) -> str:
+    """Infer accurate Quark /媒体库/<category> folder using TMDB metadata instead of Chinese display name."""
+    mtype = str(sub.get("type") or (media_info or {}).get("type") or "电影").strip()
+    name = str(sub.get("name") or (media_info or {}).get("title") or "")
+    desc = str(sub.get("description") or (media_info or {}).get("overview") or "")
+    sig = _extract_meta_signals(sub, media_info)
+    countries = sig["countries"]
+    langs = sig["langs"]
+    genre_ids = sig["genre_ids"]
+    genre_names = sig["genre_names"]
+    orig_titles = sig["orig_titles"]
+
+    is_anim = (
+        16 in genre_ids
+        or any(k in genre_names for k in ("动画", "animation", "anime"))
+        or any(k in name for k in ("剧场版", "动画", "动漫", "国漫", "日番"))
+        or any(k in desc for k in ("动漫", "动画", "新番", "国漫", "日番"))
+    )
+    is_doc = 99 in genre_ids or any(k in genre_names for k in ("纪录", "纪录片", "documentary"))
+    is_variety = bool({10764, 10767} & genre_ids) or any(k in genre_names for k in ("真人秀", "脱口秀", "综艺", "reality", "talk"))
+    is_kids = 10762 in genre_ids or any(k in genre_names for k in ("儿童", "kids"))
+
+    is_cn = bool(countries & CN_COUNTRY_CODES) or bool(langs & {"zh", "cn", "zh-cn", "zh-tw", "zh-hk", "汉语普通话", "国语", "粤语"})
+    is_jp = bool(countries & JP_COUNTRY_CODES) or ("ja" in langs) or ("日语" in langs)
+    is_asian = is_jp or bool(countries & ASIAN_COUNTRY_CODES) or bool(langs & {"ko", "th", "vi", "hi", "韩语", "泰语"})
+    is_western = bool(countries & WESTERN_COUNTRY_CODES) or bool(langs & {"en", "fr", "de", "es", "it", "pt", "ru", "sv", "no", "da", "nl", "pl", "英语", "法语", "德语", "西班牙语"})
+
+    # Fallback original_title check ONLY when explicit country/language signals are absent
+    if not (is_cn or is_asian or is_western) and orig_titles:
+        ot = orig_titles[0]
+        if re.search(r"[\u3040-\u30ff]", ot):
+            is_jp = is_asian = True
+        elif re.search(r"[\uac00-\ud7af]", ot):
+            is_asian = True
+        elif re.search(r"[A-Za-z]{3,}", ot) and not re.search(r"[\u4e00-\u9fff]", ot):
+            is_western = True
+        elif re.search(r"[\u4e00-\u9fff]", ot):
+            is_cn = True
+
     if mtype == "电影":
-        if any(k in name for k in ("剧场版", "动画")):
+        if is_anim:
             return "动画电影"
-        # Simple heuristic: default movies to 外语电影 unless CJK-only title
-        return "华语电影" if re.search(r"[\u4e00-\u9fff]", name) else "外语电影"
-    # TV/Anime
-    desc = str(sub.get("description") or "")
-    if any(k in name or k in desc for k in ("动漫", "番", "动画", "剧场")):
+        if is_cn and not is_western:
+            return "华语电影"
+        # Default movies to 外语电影 when origin is unknown (MoviePilot sub['name'] is always translated to Chinese!)
+        return "外语电影"
+
+    # TV / Anime
+    if is_anim:
+        if is_cn and not is_jp:
+            return "国漫"
+        if is_jp:
+            return "日番"
+        if is_western:
+            return "其他动画"
         return "日番"
+    if is_doc:
+        return "纪录片"
+    if is_variety:
+        return "综艺"
+    if is_kids:
+        return "儿童"
+    if is_cn and not is_western and not is_asian:
+        return "国产剧"
+    if is_asian:
+        return "亚洲剧"
+    if is_western:
+        return "欧美剧"
     return "国产剧"
 
 
@@ -525,6 +653,11 @@ def normalize_quark_strm_rel_parts(rel_parts: List[str], is_tv_category: bool) -
 
     if season_folder:
         return [show_dir, season_folder, filename]
+
+    # Flatten quality/audio/subgroup wrapper folders (e.g. 国语版 / HDR.60fps / 4K / [ANi]...) into Season 1
+    # so Emby never mis-scrapes the wrapper folder as an independent TV series.
+    if mid_dirs and all(QUARK_WRAPPER_DIR_RE.match(seg.strip()) for seg in mid_dirs):
+        return [show_dir, "Season 1", filename]
 
     return [show_dir] + mid_dirs + [filename]
 
@@ -874,6 +1007,10 @@ def select_tv_candidates(
             return (len(ep_map) * 15 + bonus, len(ep_map), avg_score)
 
         best_group, best_ep_map = max(by_group.items(), key=_group_rank)
+        # Guard against polluting Emby with 1-episode mid-series orphans (e.g. E22 / E370 / E1340)
+        # when we have no prior episodes and no season pack exists yet.
+        if not known and best_ep_map and min(best_ep_map.keys()) > 3:
+            return "none", [], ""
         ordered = [
             {k: v for k, v in best_ep_map[ep].items() if k != "_rank_score"}
             for ep in sorted(best_ep_map.keys())[: max(1, max_batch)]
@@ -1741,6 +1878,36 @@ class MoviePilotClient:
                 best_score = sc
                 best = row
         return best
+
+    async def get_media_detail(self, sub: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resolve TMDB media metadata (origin_country, original_language, genres, original_title) for a subscription."""
+        if not (MP_API_TOKEN or (MP_USERNAME and MP_PASSWORD)):
+            return None
+        tmdbid = sub.get("tmdbid")
+        mtype = str(sub.get("type") or "电影").strip()
+        name = str(sub.get("name") or "").strip()
+        year = str(sub.get("year") or "").strip()
+        if tmdbid:
+            try:
+                params = {"type_name": mtype, "title": name, "year": year}
+                if MP_API_TOKEN:
+                    async with httpx.AsyncClient(timeout=12.0) as client:
+                        resp = await client.get(
+                            f"{MP_URL}/api/v1/media/tmdb:{tmdbid}",
+                            headers={"X-API-KEY": MP_API_TOKEN},
+                            params=params,
+                        )
+                        if resp.status_code == 200:
+                            body = resp.json()
+                            if isinstance(body, dict) and (body.get("origin_country") or body.get("genres") or body.get("original_language") or body.get("tmdb_id")):
+                                return body
+                else:
+                    body = await self._bearer_request("GET", f"/api/v1/media/tmdb:{tmdbid}", params=params, timeout=12.0)
+                    if isinstance(body, dict) and (body.get("origin_country") or body.get("genres") or body.get("original_language") or body.get("tmdb_id")):
+                        return body
+            except Exception:
+                pass
+        return await self.search_media(name, media_type=mtype, year=year)
 
     async def create_subscribe(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Create one MoviePilot subscription through the authenticated user API."""
@@ -4426,20 +4593,84 @@ def decode_subtitle_bytes(raw: bytes, ext: str = "srt") -> Optional[str]:
     return text + "\n"
 
 
+SUBTITLE_SKIP_PATH_FRAGMENTS = (
+    "/study/",
+    "/movies/华语电影/",
+    "/tv/国产剧/",
+    "/tv/国漫/",
+    "/tv/综艺/",
+    "/tv/儿童/",
+)
+CHINESE_SUBTITLE_CLEANUP_RELDIRS = (
+    "movies/华语电影",
+    "tv/国产剧",
+    "tv/国漫",
+    "tv/综艺",
+    "tv/儿童",
+)
+SUBTITLE_DANMU_RE = re.compile(r"(?i)(?:弹幕|danmu|danmaku|bilibili|b站弹幕)")
+SUBTITLE_EN_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "into", "your", "our", "part", "season", "episode",
+}
+
+
+def should_skip_subtitle_path(raw_path: str) -> bool:
+    """Skip privacy/study library and Chinese-origin libraries that already carry native Chinese hardsubs."""
+    norm = "/" + str(raw_path or "").replace("\\", "/").lstrip("/")
+    return any(frag in norm for frag in SUBTITLE_SKIP_PATH_FRAGMENTS)
+
+
+def _subtitle_matches_expected_titles(sub_name: str, expected_titles: Optional[List[str]]) -> bool:
+    """Verify a Xunlei subtitle filename actually corresponds to the target movie/series title."""
+    if not expected_titles:
+        return True
+    sub_norm = _norm_text(sub_name)
+    if not sub_norm:
+        return False
+    sub_en_words = set(re.findall(r"[a-z0-9]{2,}", sub_name.lower()))
+    valid_targets = 0
+    for title in expected_titles:
+        t = str(title or "").strip()
+        if not t:
+            continue
+        t_norm = _norm_text(t)
+        if len(t_norm) < 2:
+            continue
+        valid_targets += 1
+        # Exact normalized substring match (covers Chinese and compact English titles)
+        if t_norm in sub_norm:
+            return True
+        # CJK title match: require >=2 char Chinese stem match
+        cjk_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", t)
+        if cjk_chunks and any(ch in sub_name for ch in cjk_chunks):
+            return True
+        # English/alphanumeric word overlap: require >=50% significant words (min 1 word if 1-2 words, min 2 if >=3 words)
+        en_words = [w for w in re.findall(r"[a-z0-9]{2,}", t.lower()) if w not in SUBTITLE_EN_STOPWORDS]
+        if en_words:
+            hits = sum(1 for w in en_words if w in sub_en_words or (len(w) >= 4 and w in sub_norm))
+            need = 1 if len(en_words) <= 2 else max(2, (len(en_words) + 1) // 2)
+            if hits >= need:
+                return True
+    return valid_targets == 0
+
+
 def score_xunlei_subtitle(
     row: Dict[str, Any],
     runtime_sec: int = 0,
     media_type: str = "Movie",
     season: int = 0,
     episode: int = 0,
+    expected_titles: Optional[List[str]] = None,
 ) -> Optional[int]:
-    """Rank Xunlei public subtitle candidates by Chinese language, runtime sync, and clean format."""
+    """Rank Xunlei public subtitle candidates by title match, Chinese language, runtime sync, and clean format."""
     url = str(row.get("url") or "").strip()
     ext = str(row.get("ext") or "").strip().lower().lstrip(".")
     name = str(row.get("name") or "").strip()
     if not url or ext not in ("srt", "ass", "vtt"):
         return None
-    if is_non_feature_media(name):
+    if is_non_feature_media(name) or SUBTITLE_DANMU_RE.search(name):
+        return None
+    if expected_titles and not _subtitle_matches_expected_titles(name, expected_titles):
         return None
 
     langs = [str(x) for x in (row.get("languages") or [])]
@@ -4533,6 +4764,7 @@ async def sync_external_subtitles_once(
         downloaded: List[Dict[str, Any]] = []
         skipped_existing = 0
         skipped_cooldown = 0
+        skipped_chinese = 0
         misses: List[str] = []
         errors: List[str] = []
 
@@ -4579,7 +4811,10 @@ async def sync_external_subtitles_once(
                 if processed >= cap:
                     break
                 raw_path = str(it.get("Path") or "").strip()
-                if not raw_path.lower().endswith(".strm") or "/study/" in raw_path.replace("\\", "/"):
+                if not raw_path.lower().endswith(".strm"):
+                    continue
+                if should_skip_subtitle_path(raw_path) and not (force and kw_norm):
+                    skipped_chinese += 1
                     continue
                 item_id = str(it.get("Id") or "")
                 mtype = str(it.get("Type") or "Movie")
@@ -4612,16 +4847,23 @@ async def sync_external_subtitles_once(
                 runtime_sec = int((it.get("RunTimeTicks") or 0) / 10_000_000)
 
                 queries: List[str] = []
+                expected_titles: List[str] = []
                 if mtype == "Episode":
                     s_ot = series_orig.get(series_id) or series_name
+                    if s_ot:
+                        expected_titles.append(s_ot)
+                    if series_name and series_name != s_ot:
+                        expected_titles.append(series_name)
                     if s_ot and season_num > 0 and ep_num > 0:
                         queries.append(f"{s_ot} S{season_num:02d}E{ep_num:02d}")
                     if series_name and series_name != s_ot and season_num > 0 and ep_num > 0:
                         queries.append(f"{series_name} S{season_num:02d}E{ep_num:02d}")
                 else:
                     if orig:
+                        expected_titles.append(orig)
                         queries.append(f"{orig} {year}".strip())
                     if name and name != orig:
+                        expected_titles.append(name)
                         queries.append(f"{name} {year}".strip())
 
                 scored: List[Tuple[int, Dict[str, Any]]] = []
@@ -4634,7 +4876,12 @@ async def sync_external_subtitles_once(
                             if not u or u in seen_urls:
                                 continue
                             sc = score_xunlei_subtitle(
-                                row, runtime_sec=runtime_sec, media_type=mtype, season=season_num, episode=ep_num
+                                row,
+                                runtime_sec=runtime_sec,
+                                media_type=mtype,
+                                season=season_num,
+                                episode=ep_num,
+                                expected_titles=expected_titles,
                             )
                             if sc is not None:
                                 seen_urls.add(u)
@@ -4690,10 +4937,67 @@ async def sync_external_subtitles_once(
             "downloaded": len(downloaded),
             "skipped_existing": skipped_existing,
             "skipped_cooldown": skipped_cooldown,
+            "skipped_chinese": skipped_chinese,
             "missed": len(misses),
             "emby_refreshed": emby_refreshed,
             "samples": downloaded[:15],
             "miss_samples": misses[:10],
+            "errors": errors[:10],
+        }
+
+
+async def cleanup_chinese_auto_subtitles(dry_run: bool = False) -> Dict[str, Any]:
+    """Remove auto-generated .zh.简体.default.(srt|ass|vtt) external subtitles under Chinese-origin STRM libraries."""
+    async with subtitle_sync_lock:
+        removed: List[str] = []
+        by_dir: Dict[str, int] = {}
+        errors: List[str] = []
+        suffixes = (".zh.简体.default.srt", ".zh.简体.default.ass", ".zh.简体.default.vtt")
+
+        for rel in CHINESE_SUBTITLE_CLEANUP_RELDIRS:
+            root = STRM_MEDIA_ROOT / rel
+            if not root.exists():
+                continue
+            cnt = 0
+            for p in root.rglob("*"):
+                if not p.is_file() or not p.name.endswith(suffixes):
+                    continue
+                cnt += 1
+                if not dry_run:
+                    try:
+                        p.unlink()
+                    except Exception as exc:
+                        errors.append(f"{p.name}: {exc}")
+                        continue
+                if len(removed) < 30:
+                    removed.append(str(p))
+            if cnt:
+                by_dir[rel] = cnt
+
+        total = sum(by_dir.values())
+        emby_refreshed = False
+        if not dry_run and total > 0 and EMBY_API_KEY:
+            try:
+                emby_refreshed = await emby_client.refresh_library()
+            except Exception as exc:
+                errors.append(f"emby_refresh: {exc}")
+
+        if not dry_run:
+            state: Dict[str, Any] = _load_json(SUBTITLE_STATE_FILE, {"done": {}, "misses": {}, "last_run": None})
+            state["chinese_cleanup_v212"] = {
+                "at": datetime.now(timezone.utc).isoformat(),
+                "removed": total,
+                "by_dir": by_dir,
+            }
+            _save_json(SUBTITLE_STATE_FILE, state)
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "removed": total,
+            "by_dir": by_dir,
+            "samples": removed[:20],
+            "emby_refreshed": emby_refreshed,
             "errors": errors[:10],
         }
 
@@ -5410,7 +5714,12 @@ async def poll_mp_subscriptions_once(
                                 if not insp.get("alive") or insp.get("verdict") != "clean_videos":
                                     last_err = f"夸克验货未通过({insp.get('verdict') or insp.get('reason')})"
                                     continue
-                                cat = infer_category_from_mp_sub(sub)
+                                media_info: Optional[Dict[str, Any]] = None
+                                try:
+                                    media_info = await mp_client.get_media_detail(sub)
+                                except Exception:
+                                    media_info = None
+                                cat = infer_category_from_mp_sub(sub, media_info=media_info)
                                 qres = await quark_client.transfer_share(
                                     cand["url"],
                                     category=cat,
@@ -6798,6 +7107,14 @@ async def _quark_strm_loop() -> None:
 
 async def _subtitle_sync_loop() -> None:
     await asyncio.sleep(30)
+    try:
+        st = _load_json(SUBTITLE_STATE_FILE, {})
+        if not (isinstance(st, dict) and st.get("chinese_cleanup_v212")):
+            cl = await cleanup_chinese_auto_subtitles(dry_run=False)
+            if cl.get("removed"):
+                logger.info("One-time Chinese subtitle cleanup: removed=%s by_dir=%s", cl.get("removed"), cl.get("by_dir"))
+    except Exception as exc:
+        logger.debug("One-time Chinese subtitle cleanup skipped/error: %s", exc)
     while True:
         try:
             res = await sync_external_subtitles_once()
@@ -7158,13 +7475,14 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "sync_subtitles",
-        "description": "为已入库 Emby 的 .strm 电影和剧集自动下载外挂简体中文字幕（.chs.default.srt/.ass）到同目录并刷新 Emby，实现客户端 0 流量秒出中字（后台也会每 20 分钟自动给新入库影片补字幕）。",
+        "description": "为已入库 Emby 的外语电影/欧美剧/日韩剧/日番 .strm 自动下载外挂简体中文字幕（自动跳过国漫/国产剧/华语电影等自带中文字幕的华语库并校验片名匹配，支持一键清理华语库历史误挂外挂字幕）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "可选：只给指定片名补字幕（如 蜘蛛侠、权力的游戏），留空则扫描全库缺失字幕的影片", "default": ""},
+                "keyword": {"type": "string", "description": "可选：只给指定片名补字幕（如 蜘蛛侠、权力的游戏），留空则扫描全库缺失字幕的外语影片", "default": ""},
                 "max_items": {"type": "integer", "description": "本次最多处理条数（1-120，默认 40）", "default": 40},
                 "force": {"type": "boolean", "description": "是否强制重新下载覆盖，默认 false", "default": False},
+                "cleanup_chinese": {"type": "boolean", "description": "设为 true 时清理华语库（国漫/国产剧/华语电影/综艺/儿童）下自动生成的误挂外挂字幕，默认 false", "default": False},
             },
         },
     },
@@ -7546,6 +7864,8 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
         )
 
     if name == "sync_subtitles":
+        if bool(args.get("cleanup_chinese", False)):
+            return await cleanup_chinese_auto_subtitles(dry_run=False)
         keyword = str(args.get("keyword") or "").strip()
         max_items = int(args.get("max_items") or SUBTITLE_MAX_PER_CYCLE)
         force = bool(args.get("force", False))
@@ -7653,6 +7973,11 @@ async def emby_danmu_raw(item_id: str, request: Request):
 @app.post("/api/subtitles/sync")
 async def api_sync_subtitles(keyword: str = "", max_items: int = 40, force: bool = False):
     return await sync_external_subtitles_once(keyword=keyword, max_items=max_items, force=force)
+
+
+@app.post("/api/subtitles/cleanup-chinese")
+async def api_cleanup_chinese_subtitles(dry_run: bool = False):
+    return await cleanup_chinese_auto_subtitles(dry_run=dry_run)
 
 
 @app.get("/health")

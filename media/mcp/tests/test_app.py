@@ -1453,6 +1453,105 @@ def test_pending_115_safe_auto_cleanup():
     assert "cleanup_pending" in actions and "cleanup_pending_dry_run" in actions
 
 
+def test_v212_quality_guards_subtitles_and_categories():
+    import asyncio
+    import tempfile
+
+    # 1. Chinese / local libraries must be skipped by external subtitle sync
+    assert mod.should_skip_subtitle_path("/media/tv/国漫/雪中悍刀行 (2026)/Season 1/S01E01.strm") is True
+    assert mod.should_skip_subtitle_path("/media/tv/国产剧/庆余年 (2019)/Season 1/S01E01.strm") is True
+    assert mod.should_skip_subtitle_path("/media/movies/华语电影/镖人 (2026)/镖人.strm") is True
+    assert mod.should_skip_subtitle_path("/media/tv/欧美剧/行尸走肉 (2010)/Season 1/S01E01.strm") is False
+    assert mod.should_skip_subtitle_path("/media/movies/外语电影/沙丘2 (2024)/沙丘2.strm") is False
+    assert mod.should_skip_subtitle_path("/media/tv/日番/青之箱 (2024)/Season 2/S02E10.strm") is False
+
+    # 2. Xunlei subtitle scoring rejects danmu ASS and unrelated song/movie titles
+    danmu_sub = {
+        "url": "https://sub.example/dm.ass",
+        "ext": "ass",
+        "languages": ["简体"],
+        "duration": 1500000,
+        "name": "牧神记.S01E01.B站弹幕.ass",
+    }
+    unrelated_sub = {
+        "url": "https://sub.example/song.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 1500000,
+        "name": "Goodbye.My.Friend.S01E01.chs.srt",
+    }
+    matched_sub = {
+        "url": "https://sub.example/ok.srt",
+        "ext": "srt",
+        "languages": ["简体"],
+        "duration": 3600000,
+        "name": "Better.Call.Saul.S01E01.2160p.WEB-DL.chs.srt",
+    }
+    assert mod.score_xunlei_subtitle(danmu_sub, media_type="Episode", season=1, episode=1, expected_titles=["牧神记"]) is None
+    assert mod.score_xunlei_subtitle(unrelated_sub, media_type="Episode", season=1, episode=1, expected_titles=["雪中悍刀行"]) is None
+    assert mod.score_xunlei_subtitle(matched_sub, runtime_sec=3600, media_type="Episode", season=1, episode=1, expected_titles=["Better Call Saul", "风骚律师"]) > 100
+
+    # 3. infer_category_from_mp_sub uses TMDB metadata instead of Chinese display name
+    assert mod.infer_category_from_mp_sub({"name": "沙丘3", "type": "电影"}, {"origin_country": ["US"], "original_language": "en"}) == "外语电影"
+    assert mod.infer_category_from_mp_sub({"name": "戴帽子的猫", "type": "电影"}) == "外语电影"
+    assert mod.infer_category_from_mp_sub({"name": "镖人：风起大漠", "type": "电影"}, {"origin_country": ["CN"], "original_language": "zh"}) == "华语电影"
+    assert mod.infer_category_from_mp_sub({"name": "傲风", "type": "电视剧"}, {"origin_country": ["CN"], "genre_ids": [16]}) == "国漫"
+    assert mod.infer_category_from_mp_sub({"name": "龙珠超：比鲁斯", "type": "电视剧"}, {"origin_country": ["JP"], "genre_ids": [16]}) == "日番"
+    assert mod.infer_category_from_mp_sub({"name": "政盗鲁邦", "type": "电视剧"}, {"origin_country": ["JP"], "original_language": "ja"}) == "亚洲剧"
+    assert mod.infer_category_from_mp_sub({"name": "风骚律师", "type": "电视剧"}, {"origin_country": ["US"], "original_language": "en"}) == "欧美剧"
+
+    # 4. Quark STRM wrapper dirs (国语版 / HDR.60fps / [ANi]...) flatten into Season 1
+    assert mod.normalize_quark_strm_rel_parts(["中华小当家 (1997)", "国语版", "S01E01.mkv"], True) == [
+        "中华小当家 (1997)", "Season 1", "S01E01.mkv"
+    ]
+    assert mod.normalize_quark_strm_rel_parts(["过遍千城才识君 (2026)", "HDR.60fps", "S01E01.mp4"], True) == [
+        "过遍千城才识君 (2026)", "Season 1", "S01E01.mp4"
+    ]
+
+    # 5. select_tv_candidates rejects mid-series single-episode orphans for brand-new shows (min_ep > 3)
+    orphan_only = [
+        {"cloud_type": "mikan", "title": "[GM-Team][国漫][逆天至尊][370][4K]", "url": "magnet:?xt=urn:btih:370", "score": 15},
+        {"cloud_type": "mikan", "title": "[GM-Team][国漫][逆天至尊][371][4K]", "url": "magnet:?xt=urn:btih:371", "score": 15},
+    ]
+    mode_o, picked_o, _ = mod.select_tv_candidates(orphan_only)
+    assert mode_o == "none" and picked_o == []
+    # But if we already started collecting the show (known_episodes non-empty), continuing at E370 is allowed
+    mode_c, picked_c, _ = mod.select_tv_candidates(orphan_only, known_episodes={1, 2, 3})
+    assert mode_c == "batch_episodes" and [p["episode_num"] for p in picked_c] == [370, 371]
+
+    # 6. cleanup_chinese_auto_subtitles removes only auto-generated Chinese subs and never touches .strm or foreign subs
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        orig_root = mod.STRM_MEDIA_ROOT
+        orig_state = mod.SUBTITLE_STATE_FILE
+        orig_emby_key = mod.EMBY_API_KEY
+        try:
+            mod.STRM_MEDIA_ROOT = root
+            mod.SUBTITLE_STATE_FILE = root / "sub_state.json"
+            mod.EMBY_API_KEY = ""
+            cn_dir = root / "tv" / "国漫" / "雪中悍刀行 (2026)" / "Season 1"
+            cn_dir.mkdir(parents=True)
+            cn_strm = cn_dir / "S01E01.strm"
+            cn_bad = cn_dir / "S01E01.zh.简体.default.srt"
+            cn_strm.write_text("http://example/1\n", encoding="utf-8")
+            cn_bad.write_text("1\n00:00:01,000 --> 00:00:02,000\nbad\n", encoding="utf-8")
+
+            us_dir = root / "tv" / "欧美剧" / "风骚律师 (2015)" / "Season 1"
+            us_dir.mkdir(parents=True)
+            us_sub = us_dir / "S01E01.zh.简体.default.srt"
+            us_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nok\n", encoding="utf-8")
+
+            res = asyncio.run(mod.cleanup_chinese_auto_subtitles(dry_run=False))
+            assert res["ok"] is True and res["removed"] == 1
+            assert cn_strm.exists()
+            assert not cn_bad.exists()
+            assert us_sub.exists()
+        finally:
+            mod.STRM_MEDIA_ROOT = orig_root
+            mod.SUBTITLE_STATE_FILE = orig_state
+            mod.EMBY_API_KEY = orig_emby_key
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -1476,4 +1575,5 @@ if __name__ == "__main__":
     test_cn_platform_rankings_and_special_unreleased_filters()
     test_subscription_poll_speedup_round_robin_cooldown_and_emby_preskip()
     test_pending_115_safe_auto_cleanup()
+    test_v212_quality_guards_subtitles_and_categories()
     print("ALL_MCP_TESTS_OK")
