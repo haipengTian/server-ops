@@ -36,8 +36,9 @@ ALERT_STATE_FILE = DATA_DIR / "alert_state.json"
 SUBTITLE_STATE_FILE = DATA_DIR / "subtitle_state.json"
 SEEDHUB_SESSION_FILE = DATA_DIR / "seedhub_session.json"
 RANK_SYNC_STATE_FILE = DATA_DIR / "ranking_sync_state.json"
+PENDING_CLEANUP_STATE_FILE = DATA_DIR / "pending_cleanup_state.json"
 
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.11.0"
 
 PANSOU_URL = os.environ.get("PANSOU_URL", "https://sou.thpvip.com").rstrip("/")
 PANSOU_USERNAME = os.environ.get("PANSOU_USERNAME", "")
@@ -119,6 +120,10 @@ RANK_SYNC_SOURCES = (
     ("tmdb_trending", "TMDB流行趋势", "all"),
 )
 ORGANIZE_POLL_MINUTES = max(5, int(os.environ.get("ORGANIZE_POLL_MINUTES", "15")))
+PENDING_CLEANUP_ENABLED = os.environ.get("PENDING_CLEANUP_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+PENDING_CLEANUP_POLL_MINUTES = max(30, int(os.environ.get("PENDING_CLEANUP_POLL_MINUTES", "360")))
+PENDING_CLEANUP_MIN_AGE_MINUTES = max(30, int(os.environ.get("PENDING_CLEANUP_MIN_AGE_MINUTES", "120")))
+PENDING_CLEANUP_MAX_DELETE_PER_RUN = max(1, min(int(os.environ.get("PENDING_CLEANUP_MAX_DELETE_PER_RUN", "100")), 300))
 SUBTITLE_POLL_MINUTES = max(5, int(os.environ.get("SUBTITLE_POLL_MINUTES", "20")))
 SUBTITLE_MAX_PER_CYCLE = max(1, int(os.environ.get("SUBTITLE_MAX_PER_CYCLE", "40")))
 XUNLEI_SUB_API = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
@@ -2115,10 +2120,10 @@ class MoviePilotClient:
             "results": results,
         }
 
-    async def search_transfer_history(self, title: str = "", count: int = 30) -> List[Dict[str, Any]]:
+    async def search_transfer_history(self, title: str = "", count: int = 30, page: int = 1) -> List[Dict[str, Any]]:
         if not MP_API_TOKEN:
             return []
-        params: Dict[str, Any] = {"page": 1, "count": max(1, min(count, 100))}
+        params: Dict[str, Any] = {"page": max(1, int(page or 1)), "count": max(1, min(count, 100))}
         if title.strip():
             params["title"] = title.strip()
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -2132,6 +2137,28 @@ class MoviePilotClient:
             data = body.get("data") or {}
             items = data.get("list") if isinstance(data, dict) else data
             return items if isinstance(items, list) else []
+
+    async def list_transfer_history_pages(self, pages: int = 5, count: int = 100) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        cap_pages = max(1, min(int(pages or 5), 10))
+        page_size = max(1, min(int(count or 100), 100))
+        for pg in range(1, cap_pages + 1):
+            batch = await self.search_transfer_history(title="", count=page_size, page=pg)
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+        return rows
+
+    async def delete_115_pending_item(self, fileitem: Dict[str, Any], allowed_root: str = DEFAULT_SAVE_PATH) -> Dict[str, Any]:
+        """Strictly delete a single file/directory ONLY inside 115 /待整理 (never /媒体库 or root)."""
+        root = (allowed_root or DEFAULT_SAVE_PATH).strip().rstrip("/") or "/待整理"
+        item_path = str(fileitem.get("path") or "").strip()
+        norm_path = item_path.rstrip("/")
+        if not norm_path.startswith(root + "/") or ".." in norm_path.split("/"):
+            raise ValueError(f"安全拦截：拒绝删除非 {root}/ 子路径的条目 ({item_path})")
+        return await self._bearer_request("POST", "/api/v1/storage/delete", json_body=fileitem, timeout=25.0)
 
 
 class EmbyClient:
@@ -4341,6 +4368,7 @@ mp_sub_poll_lock = asyncio.Lock()
 rank_sync_lock = asyncio.Lock()
 quark_sync_lock = asyncio.Lock()
 subtitle_sync_lock = asyncio.Lock()
+pending_cleanup_lock = asyncio.Lock()
 
 
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
@@ -5480,6 +5508,206 @@ async def check_and_organize_pending_once(path: str = DEFAULT_SAVE_PATH) -> Dict
     }
 
 
+PENDING_VIDEO_EXTS = frozenset({"mkv", "mp4", "avi", "ts", "mov", "m2ts", "flv", "wmv", "rmvb", "webm", "iso"})
+PENDING_JUNK_SUBDIRS = frozenset(
+    {
+        "sample",
+        "samples",
+        "proof",
+        "subs",
+        "subtitles",
+        "featurettes",
+        "extras",
+        "behind the scenes",
+        "deleted scenes",
+        "trailers",
+        "screens",
+        "scans",
+    }
+)
+PENDING_AD_VIDEO_RE = re.compile(
+    r"(?:更多(?:无水印)?(?:高清|原盘|电影|蓝光|高品质|(?:电视)?剧集)|打包下载|免费下载|最新域名|关注公众号|进群防迷路|欢迎加入[^\n/\\]*粉丝|^RARBG(?:\.com)?\.)",
+    re.I,
+)
+
+
+def extract_overwrite_skipped_pending_paths(
+    history_rows: List[Dict[str, Any]], root_path: str = DEFAULT_SAVE_PATH
+) -> set[str]:
+    """Collect exact /待整理/... source paths that MoviePilot explicitly skipped due to existing file in library."""
+    prefix = (root_path or DEFAULT_SAVE_PATH).strip().rstrip("/") + "/"
+    paths: set[str] = set()
+    for row in history_rows or []:
+        if not isinstance(row, dict) or row.get("status"):
+            continue
+        err = str(row.get("errmsg") or "")
+        src = str(row.get("src") or "").strip()
+        if ("存在同名文件" in err or "不覆盖" in err) and src.startswith(prefix):
+            paths.add(src)
+    return paths
+
+
+def classify_pending_115_item(
+    item: Dict[str, Any],
+    children: Optional[List[Dict[str, Any]]],
+    dup_src_paths: set[str],
+    now_ts: float,
+    min_age_sec: int,
+    root_path: str = DEFAULT_SAVE_PATH,
+) -> Tuple[str, str]:
+    """Classify one top-level /待整理 item into a safe cleanup bucket without ever touching fresh or unrecognized real media."""
+    root = (root_path or DEFAULT_SAVE_PATH).strip().rstrip("/") or "/待整理"
+    name = str(item.get("name") or "").strip()
+    path = str(item.get("path") or "").strip()
+    norm_path = path.rstrip("/")
+    if not norm_path.startswith(root + "/") or ".." in norm_path.split("/"):
+        return ("protected_path", "outside_pending_root")
+
+    try:
+        mt = float(item.get("modify_time") or 0.0)
+    except (TypeError, ValueError):
+        mt = 0.0
+    if mt > 0 and (now_ts - mt) < max(0, int(min_age_sec)):
+        return ("protected_recent", f"age={int(now_ts - mt)}s")
+
+    if str(item.get("type") or "") == "file":
+        if path in dup_src_paths:
+            return ("delete_dup", "overwrite_skipped_file")
+        ext = str(item.get("extension") or "").strip().lower()
+        if not ext and "." in name:
+            ext = name.rsplit(".", 1)[-1].lower()
+        if ext not in PENDING_VIDEO_EXTS or PENDING_AD_VIDEO_RE.search(name):
+            return ("delete_ad_or_junk", "junk_or_ad_file")
+        return ("keep_video", "top_level_video")
+
+    if children is None:
+        return ("keep_error", "children_unavailable")
+    if not children:
+        return ("delete_empty", "empty_dir")
+
+    subdirs = [c for c in children if isinstance(c, dict) and str(c.get("type") or "") == "dir"]
+    files = [c for c in children if isinstance(c, dict) and str(c.get("type") or "") == "file"]
+    non_junk_subdirs = [
+        d for d in subdirs if str(d.get("name") or "").strip().lower() not in PENDING_JUNK_SUBDIRS
+    ]
+    if non_junk_subdirs:
+        return ("keep_nested", f"subdirs={len(non_junk_subdirs)}")
+
+    real_vids: List[Dict[str, Any]] = []
+    for f in files:
+        fname = str(f.get("name") or "")
+        ext = str(f.get("extension") or "").strip().lower()
+        if not ext and "." in fname:
+            ext = fname.rsplit(".", 1)[-1].lower()
+        if ext in PENDING_VIDEO_EXTS and not PENDING_AD_VIDEO_RE.search(fname):
+            real_vids.append(f)
+
+    if not real_vids:
+        return ("delete_ad_or_sample", f"files={len(files)},junk_subdirs={len(subdirs)}")
+
+    if dup_src_paths and all(str(v.get("path") or "").strip() in dup_src_paths for v in real_vids):
+        return ("delete_dup", f"all_{len(real_vids)}_vids_overwrite_skipped")
+
+    return ("keep_video", f"real_vids={len(real_vids)}")
+
+
+async def cleanup_pending_115_once(
+    path: str = DEFAULT_SAVE_PATH,
+    dry_run: bool = False,
+    min_age_minutes: Optional[int] = None,
+    max_delete: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Safely auto-clean empty dirs, ad/Sample-only shells, and confirmed overwrite-skipped dups inside 115 /待整理."""
+    async with pending_cleanup_lock:
+        if not (MP_API_TOKEN and MP_USERNAME and MP_PASSWORD):
+            return {"ok": False, "skipped": "缺少 MoviePilot 凭据（MP_API_TOKEN/MP_USERNAME/MP_PASSWORD）"}
+
+        root = (path or DEFAULT_SAVE_PATH).strip().rstrip("/") or "/待整理"
+        if root != DEFAULT_SAVE_PATH.rstrip("/") and root != "/待整理":
+            raise ValueError(f"安全拦截：自动清理仅允许作用于 {DEFAULT_SAVE_PATH}（收到 {path}）")
+
+        age_min = PENDING_CLEANUP_MIN_AGE_MINUTES if min_age_minutes is None else max(0, int(min_age_minutes))
+        del_cap = PENDING_CLEANUP_MAX_DELETE_PER_RUN if max_delete is None else max(1, min(int(max_delete), 300))
+        now_ts = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        history_rows = await mp_client.list_transfer_history_pages(pages=5, count=100)
+        dup_src_paths = extract_overwrite_skipped_pending_paths(history_rows, root_path=root)
+        pending_items = await mp_client.list_115_dir(root)
+
+        sem = asyncio.Semaphore(3)
+
+        async def _inspect_and_classify(item: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]]:
+            if str(item.get("type") or "") != "dir":
+                kind, note = classify_pending_115_item(item, None, dup_src_paths, now_ts, age_min * 60, root_path=root)
+                return (kind, note, item)
+            # Check age/path fast before hitting 115 API for children
+            try:
+                mt = float(item.get("modify_time") or 0.0)
+            except (TypeError, ValueError):
+                mt = 0.0
+            if mt > 0 and (now_ts - mt) < age_min * 60:
+                return ("protected_recent", f"age={int(now_ts - mt)}s", item)
+            async with sem:
+                try:
+                    kids = await mp_client.list_115_dir(fileitem=item)
+                except Exception as exc:
+                    return ("keep_error", str(exc)[:100], item)
+            kind, note = classify_pending_115_item(item, kids, dup_src_paths, now_ts, age_min * 60, root_path=root)
+            return (kind, note, item)
+
+        classified = await asyncio.gather(*(_inspect_and_classify(it) for it in pending_items if isinstance(it, dict)))
+
+        counts: Dict[str, int] = {}
+        candidates: List[Tuple[str, str, Dict[str, Any]]] = []
+        delete_kinds = {"delete_empty", "delete_ad_or_sample", "delete_ad_or_junk", "delete_dup"}
+        for kind, note, item in classified:
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind in delete_kinds:
+                candidates.append((kind, note, item))
+
+        deleted = 0
+        failed = 0
+        deleted_samples: List[Dict[str, str]] = []
+        if not dry_run:
+            for kind, note, item in candidates[:del_cap]:
+                try:
+                    res = await mp_client.delete_115_pending_item(item, allowed_root=root)
+                    ok = True if not isinstance(res, dict) else bool(res.get("success", True))
+                    if ok:
+                        deleted += 1
+                        if len(deleted_samples) < 20:
+                            deleted_samples.append({"name": str(item.get("name") or ""), "reason": kind, "detail": note})
+                    else:
+                        failed += 1
+                except Exception as exc:
+                    failed += 1
+                    logger.debug("Pending cleanup delete failed for %s: %s", item.get("name"), exc)
+        else:
+            deleted_samples = [
+                {"name": str(item.get("name") or ""), "reason": kind, "detail": note}
+                for kind, note, item in candidates[:20]
+            ]
+
+        summary = {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "path": root,
+            "min_age_minutes": age_min,
+            "scanned": len(classified),
+            "eligible_to_delete": len(candidates),
+            "deleted": deleted,
+            "failed": failed,
+            "remaining_estimate": max(0, len(classified) - deleted),
+            "counts": counts,
+            "samples": deleted_samples,
+            "ran_at": now_iso,
+        }
+        if not dry_run:
+            _save_json(PENDING_CLEANUP_STATE_FILE, {"last_run": now_iso, "last_summary": summary})
+        return summary
+
+
 def _scan_local_strms(keyword: str, limit: int = 15) -> Dict[str, Any]:
     """Find matching .strm files under STRM_MEDIA_ROOT and classify source (115 vs quark)."""
     norm_kw = _norm_text(keyword)
@@ -6586,6 +6814,25 @@ async def _subtitle_sync_loop() -> None:
         await asyncio.sleep(SUBTITLE_POLL_MINUTES * 60)
 
 
+async def _pending_cleanup_loop() -> None:
+    await asyncio.sleep(180)
+    while True:
+        if PENDING_CLEANUP_ENABLED:
+            try:
+                res = await cleanup_pending_115_once(DEFAULT_SAVE_PATH, dry_run=False)
+                if res.get("deleted") or res.get("failed"):
+                    logger.info(
+                        "Pending 115 auto-cleanup: scanned=%s deleted=%s failed=%s remaining=%s",
+                        res.get("scanned"),
+                        res.get("deleted"),
+                        res.get("failed"),
+                        res.get("remaining_estimate"),
+                    )
+            except Exception as exc:
+                logger.warning("Pending 115 auto-cleanup error: %s", exc)
+        await asyncio.sleep(PENDING_CLEANUP_POLL_MINUTES * 60)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -6593,6 +6840,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_mikan_poller_loop()),
         asyncio.create_task(_mp_sub_poller_loop()),
         asyncio.create_task(_pending_organize_loop()),
+        asyncio.create_task(_pending_cleanup_loop()),
         asyncio.create_task(_quark_strm_loop()),
         asyncio.create_task(_subtitle_sync_loop()),
         asyncio.create_task(_rank_sync_loop()),
@@ -6812,8 +7060,8 @@ TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "run_now", "dry_run", "reset_sub", "organize_now"],
-                    "description": "status=查状态，run_now=立即巡检拉片，dry_run=试匹配不转存，reset_sub=重置某条订阅记录，organize_now=立即整理115待整理目录",
+                    "enum": ["status", "run_now", "dry_run", "reset_sub", "organize_now", "cleanup_pending", "cleanup_pending_dry_run"],
+                    "description": "status=查状态，run_now=立即巡检拉片，dry_run=试匹配不转存，reset_sub=重置某条订阅记录，organize_now=立即整理115待整理目录，cleanup_pending=安全清理115待整理中的空壳/纯广告/同名重复残留（保护2小时内新片与未识别正片），cleanup_pending_dry_run=仅预览可清理项不删除",
                 },
                 "sub_id": {"type": "integer", "description": "可选：指定 MoviePilot 订阅 ID"},
                 "background": {"type": "boolean", "description": "action=run_now 时设为 true 后台异步立即触发并返回，避免长任务触发 30s MCP 超时，默认 false", "default": False},
@@ -7200,6 +7448,15 @@ async def execute_tool(name: str, args: Dict[str, Any]) -> Any:
             return {"reset": removed is not None, "sub_id": sub_id}
         if action == "organize_now":
             return await check_and_organize_pending_once(DEFAULT_SAVE_PATH)
+        if action == "cleanup_pending":
+            if pending_cleanup_lock.locked():
+                return {"ok": True, "already_running": True, "message": "115 /待整理 安全清理已在后台运行中"}
+            if background:
+                _bg_manual_tasks["pending_cleanup"] = asyncio.create_task(cleanup_pending_115_once(DEFAULT_SAVE_PATH, dry_run=False))
+                return {"ok": True, "started": True, "background": True, "message": "已在后台启动 115 /待整理 安全清理"}
+            return await cleanup_pending_115_once(DEFAULT_SAVE_PATH, dry_run=False)
+        if action == "cleanup_pending_dry_run":
+            return await cleanup_pending_115_once(DEFAULT_SAVE_PATH, dry_run=True)
         raise ValueError(f"不支持的 action: {action}")
 
     if name == "search_public_bt":
@@ -7406,6 +7663,9 @@ async def health() -> Dict[str, Any]:
     rank_state = _load_json(RANK_SYNC_STATE_FILE, {})
     if not isinstance(rank_state, dict):
         rank_state = {}
+    cleanup_state = _load_json(PENDING_CLEANUP_STATE_FILE, {})
+    if not isinstance(cleanup_state, dict):
+        cleanup_state = {}
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -7431,6 +7691,10 @@ async def health() -> Dict[str, Any]:
         "rank_sync_initialized": bool(rank_state.get("initialized")),
         "rank_sync_last_run": rank_state.get("last_run"),
         "rank_sync_last_summary": rank_state.get("last_summary") or {},
+        "pending_cleanup_enabled": bool(PENDING_CLEANUP_ENABLED),
+        "pending_cleanup_poll_minutes": PENDING_CLEANUP_POLL_MINUTES,
+        "pending_cleanup_last_run": cleanup_state.get("last_run"),
+        "pending_cleanup_last_summary": cleanup_state.get("last_summary") or {},
     }
 
 

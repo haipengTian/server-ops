@@ -1313,6 +1313,146 @@ def test_subscription_poll_speedup_round_robin_cooldown_and_emby_preskip():
     assert "background" in tools_by_name["manage_ranking_sync"]["inputSchema"]["properties"]
 
 
+def test_pending_115_safe_auto_cleanup():
+    import asyncio
+    import tempfile
+
+    now_ts = 1_800_000_000.0
+    old_ts = now_ts - 10_000
+    fresh_ts = now_ts - 600  # 10 min ago -> must be protected!
+
+    history_rows = [
+        {
+            "status": False,
+            "errmsg": "媒体库存在同名文件，当前覆盖模式为不覆盖",
+            "src": "/待整理/Dup.Movie.2025/Dup.Movie.2025.2160p.mkv",
+        },
+        {
+            "status": False,
+            "errmsg": "未识别到媒体信息",
+            "src": "/待整理/Unrecognized.Show/ep01.mkv",
+        },
+        {
+            "status": True,
+            "errmsg": None,
+            "src": "/待整理/Already.Moved/ep01.mkv",
+        },
+    ]
+    dups = mod.extract_overwrite_skipped_pending_paths(history_rows, root_path="/待整理")
+    assert dups == {"/待整理/Dup.Movie.2025/Dup.Movie.2025.2160p.mkv"}
+
+    # Safety rules on classify_pending_115_item
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "x", "path": "/媒体库/电影/星际穿越/", "modify_time": old_ts}, [], dups, now_ts, 7200
+    )[0] == "protected_path"
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "fresh", "path": "/待整理/fresh/", "modify_time": fresh_ts}, [], dups, now_ts, 7200
+    )[0] == "protected_recent"
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "empty", "path": "/待整理/empty/", "modify_time": old_ts}, [], dups, now_ts, 7200
+    )[0] == "delete_empty"
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "ad_shell", "path": "/待整理/ad_shell/", "modify_time": old_ts},
+        [
+            {"type": "file", "name": "【更多无水印高清电影请访问 www.HDBTHD.com】.mkv", "extension": "mkv", "path": "/待整理/ad_shell/ad.mkv"},
+            {"type": "dir", "name": "Sample", "path": "/待整理/ad_shell/Sample/"},
+        ],
+        dups, now_ts, 7200,
+    )[0] == "delete_ad_or_sample"
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "Dup.Movie.2025", "path": "/待整理/Dup.Movie.2025/", "modify_time": old_ts},
+        [
+            {"type": "file", "name": "Dup.Movie.2025.2160p.mkv", "extension": "mkv", "path": "/待整理/Dup.Movie.2025/Dup.Movie.2025.2160p.mkv"},
+            {"type": "file", "name": "poster.jpg", "extension": "jpg", "path": "/待整理/Dup.Movie.2025/poster.jpg"},
+        ],
+        dups, now_ts, 7200,
+    )[0] == "delete_dup"
+    # Unrecognized real video MUST be kept!
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "Unrecognized.Show", "path": "/待整理/Unrecognized.Show/", "modify_time": old_ts},
+        [{"type": "file", "name": "ep01.mkv", "extension": "mkv", "path": "/待整理/Unrecognized.Show/ep01.mkv"}],
+        dups, now_ts, 7200,
+    )[0] == "keep_video"
+    # Nested real season dir MUST be kept!
+    assert mod.classify_pending_115_item(
+        {"type": "dir", "name": "MultiSeason", "path": "/待整理/MultiSeason/", "modify_time": old_ts},
+        [{"type": "dir", "name": "Season 1", "path": "/待整理/MultiSeason/Season 1/"}],
+        dups, now_ts, 7200,
+    )[0] == "keep_nested"
+
+    # Hard guard in delete_115_pending_item rejects /媒体库
+    mp = mod.MoviePilotClient()
+    try:
+        asyncio.run(mp.delete_115_pending_item({"path": "/媒体库/电影/x"}))
+        raise AssertionError("should reject /媒体库")
+    except ValueError:
+        pass
+
+    # End-to-end cleanup_pending_115_once
+    with tempfile.TemporaryDirectory() as td:
+        orig_state = mod.PENDING_CLEANUP_STATE_FILE
+        orig_tok, orig_u, orig_p = mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD
+        orig_hist = mod.mp_client.list_transfer_history_pages
+        orig_ls = mod.mp_client.list_115_dir
+        orig_del = mod.mp_client.delete_115_pending_item
+
+        deleted_names = []
+        top_items = [
+            {"type": "dir", "name": "EmptyDir", "path": "/待整理/EmptyDir/", "modify_time": 1_000_000},
+            {"type": "dir", "name": "AdOnlyDir", "path": "/待整理/AdOnlyDir/", "modify_time": 1_000_000},
+            {"type": "dir", "name": "Dup.Movie.2025", "path": "/待整理/Dup.Movie.2025/", "modify_time": 1_000_000},
+            {"type": "dir", "name": "Unrecognized.Show", "path": "/待整理/Unrecognized.Show/", "modify_time": 1_000_000},
+            {"type": "dir", "name": "FreshDownload", "path": "/待整理/FreshDownload/", "modify_time": mod.time.time() - 120},
+        ]
+        child_map = {
+            "EmptyDir": [],
+            "AdOnlyDir": [{"type": "file", "name": "RARBG.mp4", "extension": "mp4", "path": "/待整理/AdOnlyDir/RARBG.mp4"}],
+            "Dup.Movie.2025": [{"type": "file", "name": "Dup.Movie.2025.2160p.mkv", "extension": "mkv", "path": "/待整理/Dup.Movie.2025/Dup.Movie.2025.2160p.mkv"}],
+            "Unrecognized.Show": [{"type": "file", "name": "ep01.mkv", "extension": "mkv", "path": "/待整理/Unrecognized.Show/ep01.mkv"}],
+            "FreshDownload": [],
+        }
+
+        async def fake_hist(pages=5, count=100):
+            return history_rows
+
+        async def fake_ls(path="/待整理", storage="", fileitem=None):
+            if fileitem:
+                return child_map.get(fileitem["name"], [])
+            return top_items
+
+        async def fake_del(item, allowed_root="/待整理"):
+            deleted_names.append(item["name"])
+            return {"success": True}
+
+        try:
+            mod.PENDING_CLEANUP_STATE_FILE = Path(td) / "cleanup.json"
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = "t", "u", "p"
+            mod.mp_client.list_transfer_history_pages = fake_hist
+            mod.mp_client.list_115_dir = fake_ls
+            mod.mp_client.delete_115_pending_item = fake_del
+
+            dry = asyncio.run(mod.cleanup_pending_115_once(dry_run=True))
+            assert dry["ok"] is True and dry["eligible_to_delete"] == 3 and dry["deleted"] == 0
+            assert deleted_names == []
+
+            real = asyncio.run(mod.cleanup_pending_115_once(dry_run=False))
+            assert real["ok"] is True and real["deleted"] == 3 and real["failed"] == 0
+            assert set(deleted_names) == {"EmptyDir", "AdOnlyDir", "Dup.Movie.2025"}
+            assert "Unrecognized.Show" not in deleted_names
+            assert "FreshDownload" not in deleted_names
+        finally:
+            mod.PENDING_CLEANUP_STATE_FILE = orig_state
+            mod.MP_API_TOKEN, mod.MP_USERNAME, mod.MP_PASSWORD = orig_tok, orig_u, orig_p
+            mod.mp_client.list_transfer_history_pages = orig_hist
+            mod.mp_client.list_115_dir = orig_ls
+            mod.mp_client.delete_115_pending_item = orig_del
+
+    # Schema exposes cleanup_pending actions
+    tools_by_name = {t["name"]: t for t in mod.TOOLS}
+    actions = tools_by_name["manage_mp_subscriptions"]["inputSchema"]["properties"]["action"]["enum"]
+    assert "cleanup_pending" in actions and "cleanup_pending_dry_run" in actions
+
+
 if __name__ == "__main__":
     test_rank_pansou_multi_types()
     test_quark_helpers()
@@ -1335,4 +1475,5 @@ if __name__ == "__main__":
     test_ranking_sync_initial_bulk_and_incremental_dedupe()
     test_cn_platform_rankings_and_special_unreleased_filters()
     test_subscription_poll_speedup_round_robin_cooldown_and_emby_preskip()
+    test_pending_115_safe_auto_cleanup()
     print("ALL_MCP_TESTS_OK")
