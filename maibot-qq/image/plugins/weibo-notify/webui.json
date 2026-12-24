@@ -1,0 +1,781 @@
+{
+  "schema_version": 2,
+  "workspace_title": "微博签到推送",
+  "pages": [
+    {
+      "id": "weibo_notify",
+      "title": "微博签到推送",
+      "description": "配置微博超话签到面板的 Webhook 路由：按微博账号与事件类型推送到指定 QQ 群或私聊。",
+      "placement": "sidebar",
+      "icon": "list",
+      "poll_interval_seconds": 10,
+      "auto_refresh": true,
+      "queries": {
+        "status": {
+          "api": "weibo_notify_status"
+        }
+      },
+      "actions": {
+        "add_rule": {
+          "api": "weibo_add_rule",
+          "parameters": {
+            "account": {
+              "type": "string",
+              "required": false,
+              "max_length": 200
+            },
+            "event": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "all",
+                "checkin",
+                "checkin_success",
+                "checkin_failed",
+                "login_expired",
+                "login_ok",
+                "test"
+              ]
+            },
+            "target_type": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "group",
+                "private"
+              ]
+            },
+            "target_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 20
+            },
+            "note": {
+              "type": "string",
+              "required": false,
+              "max_length": 80
+            }
+          }
+        },
+        "toggle_rule": {
+          "api": "weibo_toggle_rule",
+          "parameters": {
+            "rule_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 40
+            }
+          },
+          "arguments": {
+            "rule_id": {
+              "scope": "selection",
+              "source": "selectedRule",
+              "field": "id"
+            }
+          }
+        },
+        "delete_rule": {
+          "api": "weibo_delete_rule",
+          "parameters": {
+            "rule_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 40
+            }
+          },
+          "arguments": {
+            "rule_id": {
+              "scope": "selection",
+              "source": "selectedRule",
+              "field": "id"
+            }
+          },
+          "confirmation": "确认删除这条微博签到推送路由规则？"
+        },
+        "preview_sample": {
+          "api": "weibo_preview_sample",
+          "parameters": {
+            "sample_kind": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "checkin_success",
+                "checkin_failed",
+                "login_expired",
+                "monitor_expired",
+                "test"
+              ]
+            },
+            "account_name": {
+              "type": "string",
+              "required": false,
+              "max_length": 80
+            }
+          }
+        },
+        "send_test": {
+          "api": "weibo_send_test",
+          "parameters": {
+            "sample_kind": {
+              "type": "string",
+              "required": true,
+              "choices": [
+                "checkin_success",
+                "checkin_failed",
+                "login_expired",
+                "monitor_expired",
+                "test"
+              ]
+            },
+            "account_name": {
+              "type": "string",
+              "required": false,
+              "max_length": 80
+            }
+          },
+          "confirmation": "按当前路由规则向命中的 QQ 群或私聊真实发送一条测试消息？"
+        },
+        "set_streak": {
+          "api": "weibo_set_streak",
+          "parameters": {
+            "streak_account": {
+              "type": "string",
+              "required": true,
+              "max_length": 80
+            },
+            "streak_days": {
+              "type": "integer",
+              "required": true,
+              "minimum": 0,
+              "maximum": 9999
+            },
+            "already_checked_today": {
+              "type": "boolean",
+              "required": false
+            }
+          }
+        },
+        "clear_history": {
+          "api": "weibo_clear_history",
+          "confirmation": "确认清空最近推送记录？不影响已保存的路由规则。"
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 4,
+          "children": [
+            {
+              "type": "stat",
+              "label": "启用规则",
+              "value": {
+                "source": "status",
+                "field": "enabled_rule_count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "累计收到推送",
+              "value": {
+                "source": "status",
+                "field": "total_received"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "成功投递",
+              "value": {
+                "source": "status",
+                "field": "total_sent"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "发送失败",
+              "value": {
+                "source": "status",
+                "field": "total_failed"
+              }
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "Webhook 接入状态",
+          "children": [
+            {
+              "type": "text",
+              "label": "监听服务",
+              "value": {
+                "source": "status",
+                "field": "server_status"
+              }
+            },
+            {
+              "type": "text",
+              "label": "访问密钥",
+              "value": {
+                "source": "status",
+                "field": "secret_status"
+              }
+            },
+            {
+              "type": "text",
+              "label": "当前排版风格",
+              "value": {
+                "source": "status",
+                "field": "style_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "微博面板「企业微信 Webhook」填入地址（把末尾替换为插件设置中的密钥）",
+              "value": {
+                "source": "status",
+                "field": "webhook_url_hint"
+              },
+              "format": "log"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "新增路由规则（按微博账号与事件分配 QQ 群/私聊）",
+          "children": [
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "input",
+                  "name": "account",
+                  "label": "微博账号昵称（留空或填 * 表示全部账号，多个用逗号分隔）",
+                  "value": "*"
+                },
+                {
+                  "type": "select",
+                  "name": "event",
+                  "label": "事件类型",
+                  "value": "checkin",
+                  "options": [
+                    {
+                      "label": "签到结果（成功 + 失败）",
+                      "value": "checkin"
+                    },
+                    {
+                      "label": "仅签到成功",
+                      "value": "checkin_success"
+                    },
+                    {
+                      "label": "仅签到失败",
+                      "value": "checkin_failed"
+                    },
+                    {
+                      "label": "登录失效 / 异常",
+                      "value": "login_expired"
+                    },
+                    {
+                      "label": "登录检测正常",
+                      "value": "login_ok"
+                    },
+                    {
+                      "label": "测试推送",
+                      "value": "test"
+                    },
+                    {
+                      "label": "全部事件",
+                      "value": "all"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "grid",
+              "columns": 3,
+              "children": [
+                {
+                  "type": "select",
+                  "name": "target_type",
+                  "label": "推送目标类型",
+                  "value": "group",
+                  "options": [
+                    {
+                      "label": "QQ 群",
+                      "value": "group"
+                    },
+                    {
+                      "label": "QQ 私聊",
+                      "value": "private"
+                    }
+                  ]
+                },
+                {
+                  "type": "input",
+                  "name": "target_id",
+                  "label": "QQ 群号或 QQ 号",
+                  "value": ""
+                },
+                {
+                  "type": "input",
+                  "name": "note",
+                  "label": "备注（可选，如：粉丝签到群）",
+                  "value": ""
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "label": "添加路由规则",
+              "action": "add_rule"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "已配置路由规则（点击行可启用/停用或删除）",
+          "children": [
+            {
+              "type": "text",
+              "value": "还没有配置任何路由规则。请在上方添加规则，或在插件设置页填写默认目标。",
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "rules"
+                },
+                "operator": "empty"
+              }
+            },
+            {
+              "type": "table",
+              "value": {
+                "source": "status",
+                "field": "rules"
+              },
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "rules"
+                },
+                "operator": "not_empty"
+              },
+              "selection": "selectedRule",
+              "detail": "ruleDetailDialog",
+              "columns": [
+                {
+                  "field": "account_label",
+                  "label": "微博账号"
+                },
+                {
+                  "field": "event_label",
+                  "label": "事件类型"
+                },
+                {
+                  "field": "target_label",
+                  "label": "推送目标"
+                },
+                {
+                  "field": "status_label",
+                  "label": "状态"
+                },
+                {
+                  "field": "note",
+                  "label": "备注"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "查看麦麦当前已知的 QQ 群与私聊号码（方便核对）",
+          "children": [
+            {
+              "type": "text",
+              "value": "暂未读取到 QQ 会话，可直接手动填写 QQ 群号或 QQ 号。",
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "known_chats"
+                },
+                "operator": "empty"
+              }
+            },
+            {
+              "type": "table",
+              "value": {
+                "source": "status",
+                "field": "known_chats"
+              },
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "known_chats"
+                },
+                "operator": "not_empty"
+              },
+              "columns": [
+                {
+                  "field": "target_type_label",
+                  "label": "类型"
+                },
+                {
+                  "field": "target_id",
+                  "label": "群号 / QQ 号"
+                },
+                {
+                  "field": "session_id",
+                  "label": "会话 ID"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "账号连续签到天数记录与手动校准",
+          "children": [
+            {
+              "type": "text",
+              "value": "收到真实签到推送后会自动按天累计连续签到天数。如果上线前已经连续签到一段时间，可在下方手动校准初始天数。",
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "streaks"
+                },
+                "operator": "empty"
+              }
+            },
+            {
+              "type": "table",
+              "value": {
+                "source": "status",
+                "field": "streaks"
+              },
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "streaks"
+                },
+                "operator": "not_empty"
+              },
+              "columns": [
+                {
+                  "field": "account",
+                  "label": "微博账号"
+                },
+                {
+                  "field": "streak_label",
+                  "label": "当前连续签到"
+                },
+                {
+                  "field": "total_label",
+                  "label": "累计签到"
+                },
+                {
+                  "field": "last_checkin_date",
+                  "label": "最近签到日期"
+                }
+              ]
+            },
+            {
+              "type": "grid",
+              "columns": 3,
+              "children": [
+                {
+                  "type": "input",
+                  "name": "streak_account",
+                  "label": "微博账号昵称",
+                  "value": ""
+                },
+                {
+                  "type": "input",
+                  "name": "streak_days",
+                  "label": "已连续签到天数（填 0 清除）",
+                  "value": 1
+                },
+                {
+                  "type": "switch",
+                  "name": "already_checked_today",
+                  "label": "今天已包含在内",
+                  "value": true
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "label": "保存连续签到校准",
+              "action": "set_streak",
+              "variant": "muted"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "消息排版预览与试发验证",
+          "children": [
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "select",
+                  "name": "sample_kind",
+                  "label": "模拟事件类型",
+                  "value": "checkin_success",
+                  "options": [
+                    {
+                      "label": "超话签到成功",
+                      "value": "checkin_success"
+                    },
+                    {
+                      "label": "超话签到部分失败",
+                      "value": "checkin_failed"
+                    },
+                    {
+                      "label": "单账号登录失效",
+                      "value": "login_expired"
+                    },
+                    {
+                      "label": "例行多账号检测异常",
+                      "value": "monitor_expired"
+                    },
+                    {
+                      "label": "连通测试消息",
+                      "value": "test"
+                    }
+                  ]
+                },
+                {
+                  "type": "input",
+                  "name": "account_name",
+                  "label": "模拟微博账号昵称",
+                  "value": "示例微博号"
+                }
+              ]
+            },
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "button",
+                  "label": "仅预览排版效果",
+                  "action": "preview_sample",
+                  "variant": "muted"
+                },
+                {
+                  "type": "button",
+                  "label": "按路由规则试发到 QQ",
+                  "action": "send_test"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "label": "最终发送到 QQ 的排版预览",
+              "value": {
+                "source": "status",
+                "field": "preview_text"
+              },
+              "format": "log"
+            }
+          ]
+        },
+        {
+          "type": "card",
+          "label": "最近推送记录（点击行查看详情）",
+          "children": [
+            {
+              "type": "text",
+              "value": "还没有收到推送记录。",
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "history"
+                },
+                "operator": "empty"
+              }
+            },
+            {
+              "type": "table",
+              "value": {
+                "source": "status",
+                "field": "history"
+              },
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "history"
+                },
+                "operator": "not_empty"
+              },
+              "selection": "selectedHistory",
+              "detail": "historyDetailDialog",
+              "columns": [
+                {
+                  "field": "time",
+                  "label": "时间"
+                },
+                {
+                  "field": "source",
+                  "label": "来源"
+                },
+                {
+                  "field": "event_label",
+                  "label": "事件"
+                },
+                {
+                  "field": "accounts",
+                  "label": "微博账号"
+                },
+                {
+                  "field": "result_label",
+                  "label": "结果"
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "label": "清空历史记录",
+              "action": "clear_history",
+              "variant": "danger",
+              "when": {
+                "reference": {
+                  "source": "status",
+                  "field": "history"
+                },
+                "operator": "not_empty"
+              }
+            }
+          ]
+        },
+        {
+          "type": "dialog",
+          "name": "ruleDetailDialog",
+          "label": "路由规则操作",
+          "children": [
+            {
+              "type": "text",
+              "label": "微博账号",
+              "value": {
+                "scope": "selection",
+                "source": "selectedRule",
+                "field": "account_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "事件类型",
+              "value": {
+                "scope": "selection",
+                "source": "selectedRule",
+                "field": "event_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "推送目标",
+              "value": {
+                "scope": "selection",
+                "source": "selectedRule",
+                "field": "target_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "当前状态",
+              "value": {
+                "scope": "selection",
+                "source": "selectedRule",
+                "field": "status_label"
+              }
+            },
+            {
+              "type": "text",
+              "label": "备注",
+              "value": {
+                "scope": "selection",
+                "source": "selectedRule",
+                "field": "note"
+              }
+            },
+            {
+              "type": "grid",
+              "columns": 2,
+              "children": [
+                {
+                  "type": "button",
+                  "label": "切换启用 / 停用",
+                  "action": "toggle_rule",
+                  "variant": "muted"
+                },
+                {
+                  "type": "button",
+                  "label": "删除这条规则",
+                  "action": "delete_rule",
+                  "variant": "danger"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "dialog",
+          "name": "historyDetailDialog",
+          "label": "推送记录详情",
+          "children": [
+            {
+              "type": "text",
+              "label": "时间",
+              "value": {
+                "scope": "selection",
+                "source": "selectedHistory",
+                "field": "time"
+              }
+            },
+            {
+              "type": "text",
+              "label": "命中目标",
+              "value": {
+                "scope": "selection",
+                "source": "selectedHistory",
+                "field": "targets_summary"
+              }
+            },
+            {
+              "type": "text",
+              "label": "排版内容",
+              "value": {
+                "scope": "selection",
+                "source": "selectedHistory",
+                "field": "formatted_preview"
+              },
+              "format": "log"
+            },
+            {
+              "type": "text",
+              "label": "错误信息",
+              "value": {
+                "scope": "selection",
+                "source": "selectedHistory",
+                "field": "error"
+              },
+              "when": {
+                "reference": {
+                  "scope": "selection",
+                  "source": "selectedHistory",
+                  "field": "error"
+                },
+                "operator": "not_empty"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "required_capabilities": [
+    "declarative_basic"
+  ]
+}
